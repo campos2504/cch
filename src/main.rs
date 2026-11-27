@@ -1,0 +1,1432 @@
+// cch: opens Claude Code with another account without logging in again and without losing the conversation.
+//
+// Each account is an already logged-in Claude config dir. cch runs claude with that dir, so claude keeps
+// refreshing the login itself, shared safely with every other process on the same account. The account dir's
+// history entries (projects/, history.jsonl, ...) are links into the Claude dir in use ($CLAUDE_CONFIG_DIR or
+// ~/.claude), so `-c`/`--resume` work across accounts.
+// Usage (5h/7d) is read through claude itself (get_usage), which also refreshes the account's login.
+use serde_json::{Map, Value, json};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::{self, BufRead, BufReader, IsTerminal, Write},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const HELP: &str = "\
+cch - open Claude Code with another account, no re-login, same conversation
+
+  cch usage              usage (5h and 7d) of all accounts (--usage; plain `cch` too)
+  cch usage -w           same, refreshed every 60s (-w, --watch)
+  cch 3 | cch work       open Claude on account 3 (number or alias)
+  cch 3 -c               continue this folder's last conversation on account 3
+  cch 3 -m \"text\"        open the chat already sending a message (-m, --message)
+  cch [options]          open on the default account; options go straight to claude
+                         (-c, --resume ID, --model ...)
+  cch use 3              set the default account (for this Claude dir)
+  cch unset              no default account: claude uses its own login
+  cch add 5 [-n name] [dir]
+                         register account 5 (creates the dir, logs in once)
+  cch login 5            redo the login of account 5
+  cch remove 5           unregister account 5 (the dir is kept)
+  cch name 5 work        set an alias for account 5 (cch name 5 - removes it)
+  cch completion SHELL   print the completion script (fish, bash or zsh)
+  cch version            print the version (-v, --version)
+  cch upgrade            upgrade to the latest release (-u, --upgrade)
+  cch help               this help (-h, --help)
+
+Conversations live in the Claude dir in use ($CLAUDE_CONFIG_DIR or ~/.claude):
+each account dir links its history there, so the account only changes who pays. Registry: ~/.config/cch/accounts.json";
+
+const SUBS: &[(&str, &str)] = &[
+    ("usage", "usage of all accounts"),
+    ("use", "set the default account"),
+    ("unset", "clear the default account"),
+    ("add", "register an account"),
+    ("login", "redo an account's login"),
+    ("remove", "unregister an account"),
+    ("name", "set or remove an alias"),
+    ("completion", "print a shell completion script"),
+    ("version", "print the version"),
+    ("upgrade", "upgrade to the latest release"),
+    ("help", "show help"),
+];
+
+/// Set for the claude that cch opens: the Claude dir whose conversations are shared (its own
+/// CLAUDE_CONFIG_DIR then points at the account dir).
+const HOME_ENV: &str = "CCH_HOME_CONFIG";
+/// Entries of the Claude dir in use that each account dir links to: conversations, history and the
+/// user's own settings/extensions. Everything else (login, .claude.json, caches) stays per account.
+const SHARED: &[&str] = &[
+    "projects", "history.jsonl", "file-history", "todos", "plans", "shell-snapshots", "session-env", "paste-cache",
+    "settings.json", "CLAUDE.md", "agents", "commands", "skills", "plugins",
+];
+/// Shared entries created in the Claude dir in use when missing (files listed here, the rest are dirs).
+const SHARED_FILES: &[&str] = &["history.jsonl", "settings.json", "CLAUDE.md"];
+const STALE_MS: i64 = 10 * 60 * 1000; // cache older than this is flagged in completions
+const WATCH_SECS: u64 = 60;
+const USAGE_ARGS: &[&str] = &[
+    "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+    "--no-session-persistence", "--tools", "", "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}",
+    "--setting-sources", "", "--settings", "{\"disableAllHooks\":true}",
+];
+
+struct Account {
+    dir: PathBuf,
+    name: Option<String>,
+}
+type Accounts = BTreeMap<u32, Account>;
+
+fn home() -> PathBuf {
+    PathBuf::from(env::var_os("HOME").unwrap_or_default())
+}
+
+fn xdg(var: &str, rel: &str) -> PathBuf {
+    env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(rel))
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+fn claude_bin() -> String {
+    env::var("CCH_CLAUDE").unwrap_or_else(|_| "claude".into())
+}
+
+fn read_json(file: &Path) -> Option<Value> {
+    serde_json::from_slice(&fs::read(file).ok()?).ok()
+}
+
+fn write_atomic(file: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(p) = file.parent() {
+        fs::create_dir_all(p)?;
+    }
+    let tmp = file.with_extension("tmp");
+    fs::write(&tmp, data)?;
+    fs::rename(tmp, file)
+}
+
+/* ---------------- registry: ~/.config/cch/accounts.json = {"1": {"dir": "...", "name": "work"}, ...} ---------------- */
+
+fn registry_file(name: &str) -> PathBuf {
+    xdg("XDG_CONFIG_HOME", ".config").join("cch").join(name)
+}
+
+/// Parses the registry. Accepts the new format ({"1": {"dir", "name"}}) and the old one ({"1": "/dir"}).
+fn parse_registry(v: &Value) -> Accounts {
+    let Value::Object(m) = v else { return Accounts::new() };
+    m.iter()
+        .filter_map(|(k, v)| {
+            let (dir, name) = match v {
+                Value::String(s) => (s.as_str(), None),
+                _ => (v["dir"].as_str()?, v["name"].as_str().map(String::from)),
+            };
+            Some((k.parse().ok()?, Account { dir: PathBuf::from(dir), name }))
+        })
+        .collect()
+}
+
+fn load() -> Accounts {
+    let file = registry_file("accounts.json");
+    if let Some(v) = read_json(&file) {
+        return parse_registry(&v);
+    }
+    // migrate the registry of older versions (cnh, cct; kept in place)
+    let cfg = xdg("XDG_CONFIG_HOME", ".config");
+    let old = [cfg.join("cnh/accounts.json"), cfg.join("cct/accounts.json"), cfg.join("cct/contas.json")];
+    if let Some(v) = old.iter().find_map(|f| read_json(f)) {
+        let a = parse_registry(&v);
+        let _ = save(&a);
+        eprintln!("cch: migrated {} account(s) to {}", a.len(), file.display());
+        return a;
+    }
+    let a = import_claude_limits();
+    if !a.is_empty() {
+        let _ = save(&a);
+        eprintln!("cch: imported {} account(s) from claude-limits into {}", a.len(), file.display());
+    }
+    a
+}
+
+/// First run: the accounts of claude-limits (hub/accounts.json), numbered by the digits in the label (Dev01 -> 1).
+fn import_claude_limits() -> Accounts {
+    let dir = read_json(&home().join(".config/claude-limits/config.json"))
+        .and_then(|v| v["dir"].as_str().map(PathBuf::from))
+        .unwrap_or_else(|| home().join("dashclaude/claude-usage-dashboard"));
+    let mut c = Accounts::new();
+    let Some(Value::Array(list)) = read_json(&dir.join("hub/accounts.json")) else { return c };
+    for a in &list {
+        let Some(path) = a["configDir"].as_str() else { continue };
+        let label = a["label"].as_str().unwrap_or(path);
+        let digits: String = label.chars().filter(char::is_ascii_digit).collect();
+        let n = match digits.parse::<u32>() {
+            Ok(n) if n > 0 && !c.contains_key(&n) => n,
+            _ => (1..).find(|n| !c.contains_key(n)).unwrap(),
+        };
+        c.insert(n, Account { dir: PathBuf::from(path), name: None });
+    }
+    c
+}
+
+fn save(c: &Accounts) -> io::Result<()> {
+    let m: Map<String, Value> = c
+        .iter()
+        .map(|(n, a)| {
+            let mut o = Map::new();
+            o.insert("dir".into(), json!(a.dir));
+            if let Some(name) = &a.name {
+                o.insert("name".into(), json!(name));
+            }
+            (n.to_string(), Value::Object(o))
+        })
+        .collect();
+    write_atomic(&registry_file("accounts.json"), &serde_json::to_vec_pretty(&m)?)
+}
+
+/// Alias rule: [a-z0-9_-]{1,32}, not all digits, not a subcommand, not another account's alias.
+fn check_alias(accounts: &Accounts, n: u32, name: &str) -> Result<(), String> {
+    let ok_chars = name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    if name.is_empty() || name.len() > 32 || !ok_chars {
+        return Err("alias must match [a-z0-9_-]{1,32}".into());
+    }
+    if name.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("alias cannot be only digits".into());
+    }
+    if SUBS.iter().any(|(s, _)| *s == name) {
+        return Err(format!("\"{name}\" is a subcommand name"));
+    }
+    if let Some((o, _)) = accounts.iter().find(|&(&o, a)| o != n && a.name.as_deref() == Some(name)) {
+        return Err(format!("alias \"{name}\" is already used by account {o}"));
+    }
+    Ok(())
+}
+
+/// Number or alias -> account number (the account must be registered).
+fn resolve(accounts: &Accounts, s: &str) -> Result<u32, String> {
+    if s.bytes().all(|b| b.is_ascii_digit()) && !s.is_empty() {
+        let n: u32 = s.parse().map_err(|_| format!("invalid account \"{s}\""))?;
+        return if accounts.contains_key(&n) { Ok(n) } else { Err(format!("account {n} is not registered (cch add {n})")) };
+    }
+    accounts
+        .iter()
+        .find(|(_, a)| a.name.as_deref() == Some(s))
+        .map(|(&n, _)| n)
+        .ok_or_else(|| format!("unknown account or command \"{s}\""))
+}
+
+/// "3" or "3 (work)"
+fn label(accounts: &Accounts, n: u32) -> String {
+    match accounts.get(&n).and_then(|a| a.name.as_deref()) {
+        Some(name) => format!("{n} ({name})"),
+        None => n.to_string(),
+    }
+}
+
+/* ---------------- per-folder settings in .claude.json ---------------- */
+
+/// `.claude.json` of a Claude dir. For the default ~/.claude, claude keeps it in the home dir instead.
+fn claude_json(dir: &Path) -> PathBuf {
+    let inside = dir.join(".claude.json");
+    if !inside.exists() && dir == home().join(".claude") { home().join(".claude.json") } else { inside }
+}
+
+/// Per-folder keys of `.claude.json` that follow the user to every account.
+const FOLDER_FLAGS: &[&str] = &["hasTrustDialogAccepted", "hasClaudeMdExternalIncludesApproved", "hasClaudeMdExternalIncludesWarningShown"];
+const FOLDER_LISTS: &[&str] = &["allowedTools", "enabledMcpjsonServers", "disabledMcpjsonServers"];
+
+/// Copies folder trust, approvals and MCP servers from `base` into `acch` (the base wins on conflicts,
+/// lists are merged). Account, login and cache keys are left alone. Returns whether `acch` changed.
+fn merge_settings(base: &Value, acch: &mut Value) -> bool {
+    let before = acch.clone();
+    let Some(a) = acch.as_object_mut() else { return false };
+    let merge_map = |dst: &mut Map<String, Value>, key: &str, src: &Value| {
+        if let Some(m) = src[key].as_object().filter(|m| !m.is_empty()) {
+            let d = dst.entry(key).or_insert_with(|| json!({}));
+            if let Some(d) = d.as_object_mut() {
+                for (k, v) in m {
+                    d.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    };
+    merge_map(a, "mcpServers", base);
+    if let Some(projects) = base["projects"].as_object() {
+        let ap = a.entry("projects").or_insert_with(|| json!({}));
+        let Some(ap) = ap.as_object_mut() else { return false };
+        for (path, bp) in projects {
+            let ep = ap.entry(path.clone()).or_insert_with(|| json!({}));
+            let Some(ep) = ep.as_object_mut() else { continue };
+            for f in FOLDER_FLAGS {
+                if bp[f] == true {
+                    ep.insert(f.to_string(), json!(true));
+                }
+            }
+            for l in FOLDER_LISTS {
+                if let Some(items) = bp[l].as_array().filter(|i| !i.is_empty()) {
+                    let list = ep.entry(l.to_string()).or_insert_with(|| json!([]));
+                    if let Some(list) = list.as_array_mut() {
+                        for i in items {
+                            if !list.contains(i) {
+                                list.push(i.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            merge_map(ep, "mcpServers", bp);
+        }
+    }
+    *acch != before
+}
+
+/// Brings the per-folder settings of the Claude dir in use into the account dir.
+fn sync_settings(acch: &Path, base: &Path) -> io::Result<()> {
+    let (bf, af) = (claude_json(base), acch.join(".claude.json"));
+    let (Some(b), Some(mut a)) = (read_json(&bf), read_json(&af)) else { return Ok(()) };
+    if merge_settings(&b, &mut a) {
+        let mode = fs::metadata(&af)?.permissions();
+        let tmp = acch.join(format!(".claude.json.cch-tmp.{}", std::process::id()));
+        fs::write(&tmp, serde_json::to_vec_pretty(&a).map_err(io::Error::other)?)?;
+        fs::set_permissions(&tmp, mode)?;
+        fs::rename(tmp, af)?;
+    }
+    Ok(())
+}
+
+/* ---------------- default account: <Claude dir>/.cch-account ---------------- */
+
+/// The Claude dir whose conversations are used (inside a chat opened by cch, the one it came from).
+fn claude_dir() -> PathBuf {
+    env::var_os(HOME_ENV)
+        .or_else(|| env::var_os("CNH_HOME_CONFIG")) // chats opened by older versions
+        .or_else(|| env::var_os("CCT_HOME_CONFIG"))
+        .or_else(|| env::var_os("CLAUDE_CONFIG_DIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".claude"))
+}
+
+/// `<name>.cch-bak` in `dir`, or `<name>.cch-bak.2`, `.3`... if taken.
+fn free_name(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(format!("{name}.cch-bak"));
+    if fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    (2..).map(|i| dir.join(format!("{name}.cch-bak.{i}"))).find(|p| fs::symlink_metadata(p).is_err()).unwrap()
+}
+
+/// Makes the account dir's shared entries links into `base`. A real file/dir already there is kept
+/// as `<name>.cch-bak`. Each link is swapped in atomically (two cch starting together is fine).
+fn link_shared(acch: &Path, base: &Path) -> io::Result<()> {
+    let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y);
+    if same(acch, base) {
+        return Ok(());
+    }
+    fs::create_dir_all(base)?;
+    for name in SHARED {
+        let target = base.join(name);
+        if !target.exists() && SHARED_FILES.contains(name) {
+            // history.jsonl is created so it is shared from the start; settings/CLAUDE.md only if the user has them
+            if *name != "history.jsonl" {
+                continue;
+            }
+            fs::OpenOptions::new().create(true).append(true).open(&target)?;
+        } else if !target.exists() {
+            fs::create_dir_all(&target)?;
+        }
+        let link = acch.join(name);
+        match fs::symlink_metadata(&link) {
+            Ok(m) if m.file_type().is_symlink() => {
+                if fs::read_link(&link).is_ok_and(|t| t == target) {
+                    continue;
+                }
+            }
+            Ok(m) => {
+                // a shared file claude rewrote in the account dir (its writes replace the link) and that is
+                // newer than the shared one is the latest version: it becomes the shared file
+                let newer = m.is_file()
+                    && fs::metadata(&target).and_then(|t| t.modified()).is_ok_and(|t| m.modified().is_ok_and(|a| a > t));
+                if newer {
+                    fs::rename(&target, free_name(base, name))?;
+                    fs::rename(&link, &target)?;
+                } else {
+                    fs::rename(&link, free_name(acch, name))?;
+                }
+            }
+            Err(_) => {}
+        }
+        let tmp = acch.join(format!(".{name}.cch-tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(&target, &tmp)?;
+        fs::rename(&tmp, &link)?;
+    }
+    Ok(())
+}
+
+fn default_account() -> Option<u32> {
+    let d = claude_dir();
+    // .cct-account / .cct-conta: names used by older versions
+    let s = [".cch-account", ".cnh-account", ".cct-account", ".cct-conta"].iter().find_map(|f| fs::read_to_string(d.join(f)).ok())?;
+    s.trim().parse().ok()
+}
+
+/* ---------------- login and usage of an account ---------------- */
+
+struct Login {
+    expires: i64,
+}
+
+fn login(dir: &Path) -> Option<Login> {
+    let v = read_json(&dir.join(".credentials.json"))?;
+    let o = &v["claudeAiOauth"];
+    o["accessToken"].as_str()?;
+    Some(Login { expires: o["expiresAt"].as_i64().unwrap_or(0) })
+}
+
+fn email(dir: &Path) -> String {
+    read_json(&dir.join(".claude.json"))
+        .and_then(|v| v["oauthAccount"]["emailAddress"].as_str().map(String::from))
+        .unwrap_or_else(|| "?".into())
+}
+
+/// claude command for an account dir, with no outside credential leaking in.
+fn claude_for(dir: &Path) -> Command {
+    let mut c = Command::new(claude_bin());
+    c.env("CLAUDE_CONFIG_DIR", dir).env_remove("CLAUDE_CODE_OAUTH_TOKEN").env_remove("ANTHROPIC_API_KEY");
+    c
+}
+
+type Window = (f64, Option<i64>); // (% used, reset time in epoch ms)
+
+fn window(j: &Value) -> Option<Window> {
+    let u = j["utilization"].as_f64()?;
+    let t = match &j["resets_at"] {
+        Value::String(s) => iso_ms(s),
+        Value::Number(n) => n.as_f64().map(|v| if v < 1e11 { v as i64 * 1000 } else { v as i64 }),
+        _ => None,
+    };
+    Some((u, t))
+}
+
+/// Asks for usage over claude's control protocol (spends no tokens). Refreshes the login if needed.
+fn query(dir: &Path) -> Result<(Window, Window), String> {
+    let mut p = claude_for(dir)
+        .args(USAGE_ARGS)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not run `{}`: {e}", claude_bin()))?;
+    let mut stdin = p.stdin.take().unwrap();
+    let stdout = p.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        for l in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(l).is_err() {
+                break;
+            }
+        }
+    });
+    let send = |s: &mut std::process::ChildStdin, id: &str, req: Value| {
+        let _ = writeln!(s, "{}", json!({"type":"control_request","request_id":id,"request":req}));
+        let _ = s.flush();
+    };
+    send(&mut stdin, "initialize", json!({"subtype":"initialize"}));
+    let deadline = SystemTime::now() + Duration::from_secs(25);
+    let res = loop {
+        let left = deadline.duration_since(SystemTime::now()).unwrap_or_default();
+        let Ok(l) = rx.recv_timeout(left) else { break Err("timed out".to_string()) };
+        let Ok(m) = serde_json::from_str::<Value>(&l) else { continue };
+        if m["type"] != "control_response" {
+            continue;
+        }
+        let r = &m["response"];
+        if r["subtype"] != "success" {
+            break Err("claude refused (not logged in?)".into());
+        }
+        match r["request_id"].as_str() {
+            Some("initialize") => send(&mut stdin, "usage", json!({"subtype":"get_usage","skip_behaviors":true})),
+            Some("usage") => {
+                let rl = &r["response"]["rate_limits"];
+                if r["response"]["rate_limits_available"] != true || rl.is_null() {
+                    break Err("not logged in (cch login N)".into());
+                }
+                break match (window(&rl["five_hour"]), window(&rl["seven_day"])) {
+                    (Some(a), Some(b)) => Ok((a, b)),
+                    _ => Err("unexpected response".into()),
+                };
+            }
+            _ => {}
+        }
+    };
+    drop(stdin);
+    let _ = p.kill();
+    let _ = p.wait();
+    res
+}
+
+/* ---------------- usage cache: ~/.cache/cch/usage.json ---------------- */
+
+fn cache_file() -> PathBuf {
+    xdg("XDG_CACHE_HOME", ".cache").join("cch/usage.json")
+}
+
+fn cache_update(results: &[(u32, (Window, Window))]) {
+    let mut m = match read_json(&cache_file()) {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    for (n, ((h5, _), (d7, _))) in results {
+        m.insert(n.to_string(), json!({"five_hour": h5, "seven_day": d7, "at": now_ms()}));
+    }
+    let _ = serde_json::to_vec(&m).map(|b| write_atomic(&cache_file(), &b));
+}
+
+/* ---------------- dates ---------------- */
+
+/// "2026-11-27T16:50:00.385Z" or "+00:00" -> epoch ms
+fn iso_ms(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    let num = |i: usize, n: usize| s.get(i..i + n)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (num(0, 4)?, num(5, 2)?, num(8, 2)?, num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    let mut i = 19;
+    let mut ms = 0;
+    if b.get(i) == Some(&b'.') {
+        let start = i + 1;
+        i = start;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        let frac = &s[start..i.min(start + 3)];
+        ms = frac.parse::<i64>().unwrap_or(0) * 10_i64.pow(3 - frac.len() as u32);
+    }
+    let off = match b.get(i) {
+        Some(b'+') | Some(b'-') => {
+            let sign = if b[i] == b'-' { -1 } else { 1 };
+            sign * (num(i + 1, 2)? * 60 + num(i + 4, 2)?) * 60_000
+        }
+        _ => 0,
+    };
+    let (yy, mm) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * mm + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86_400_000 + ((h * 60 + mi) * 60 + se) * 1000 + ms - off)
+}
+
+/// Time until `ms`: "12min", "2h13", "3d4h"; "now" if already past.
+fn until(ms: i64) -> String {
+    let m = (ms - now_ms()) / 60_000;
+    match m {
+        ..=0 => "now".into(),
+        1..60 => format!("{m}min"),
+        60..1440 => format!("{}h{:02}", m / 60, m % 60),
+        _ => format!("{}d{}h", m / 1440, m % 1440 / 60),
+    }
+}
+
+/// Local time as HH:MM:SS.
+fn local_time() -> String {
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    }
+}
+
+/* ---------------- looks: the hermit crab of cch (= conch), colors, animation ---------------- */
+
+/// Animation frames of the crab (two pixels per terminal row). W eye, E pupil, O/o body.
+const CRAB: &[&[&str]] = &[
+    &[
+        "O.O.........",
+        "OoO.........",
+        ".O..W..W....",
+        ".O..E..E....",
+        ".O..o..o..O.",
+        ".OOOOOOOOOO.",
+        "..OOOOOOOO..",
+        "..OoOOOOoO..",
+        "...OOOOOO...",
+        "..o.o..o.o..",
+    ],
+    &[
+        "............",
+        "O.O.........",
+        "OoO.W..W....",
+        ".O..E..E....",
+        ".O..o..o..O.",
+        ".OOOOOOOOOO.",
+        "..OOOOOOOO..",
+        "..OoOOOOoO..",
+        "...OOOOOO...",
+        ".o.o..o.o...",
+    ],
+    &[
+        "O.O.........",
+        "OoO.........",
+        ".O..........",
+        ".O..E..E....",
+        ".O..o..o..O.",
+        ".OOOOOOOOOO.",
+        "..OOOOOOOO..",
+        "..OoOOOOoO..",
+        "...OOOOOO...",
+        "..o.o..o.o..",
+    ],
+];
+/// The conch the crab stands next to (drawn to its right, two pixel rows higher).
+const CONCH: &[&str] = &[
+    "....bbbbbb.....",
+    "..bbSSSSSSbb...",
+    ".bSSSsbbbsSSb..",
+    "bSSsbSSSSbsSSb.",
+    "bSsbSSbbSSbsSb.",
+    "bSsbSbSSbSbsSb.",
+    "bSsbSbbSSbsSSb.",
+    "bSSsbSSSbsSSb..",
+    "bSSSsbbbsSSb...",
+    "bbSSSSSSSb.....",
+    ".bbbbbbbb......",
+    "...............",
+];
+
+/// Frame order and how long each one stays: wave twice, blink, rest.
+const DANCE: &[(usize, u64)] = &[(0, 110), (1, 110), (0, 110), (1, 110), (0, 160), (2, 120), (0, 0)];
+
+const ORANGE: &str = "\x1b[38;2;217;119;87m";
+const BOLD_ORANGE: &str = "\x1b[1;38;2;217;119;87m";
+const DIM: &str = "\x1b[2m";
+const BOLD: &str = "\x1b[1m";
+const RESET: &str = "\x1b[0m";
+
+type Rgb = (u8, u8, u8);
+
+/// Body colors for the crab that moves in (the one moving out is always orange).
+const CRAB_COLORS: &[Rgb] = &[(86, 156, 214), (106, 190, 110), (170, 120, 220), (230, 190, 80), (230, 120, 170)];
+const CRAB_ORANGE: Rgb = (217, 119, 87);
+
+fn shade((r, g, b): Rgb) -> Rgb {
+    (r * 3 / 4, g * 3 / 4, b * 3 / 4)
+}
+
+fn crab_px(c: u8, body: Rgb) -> Option<Rgb> {
+    match c {
+        b'O' => Some(body),
+        b'o' => Some(shade(body)),
+        b'E' => Some((28, 28, 32)),
+        b'W' => Some((250, 250, 250)),
+        _ => None,
+    }
+}
+
+fn conch_px(c: u8) -> Option<Rgb> {
+    match c {
+        b'S' => Some((242, 224, 192)),
+        b's' => Some((214, 180, 136)),
+        b'b' => Some((120, 78, 52)),
+        _ => None,
+    }
+}
+
+const CONCH_X: i32 = 17;
+
+/// One picture: a crab frame at column `x` and, optionally, the conch in front of it (a crab
+/// "inside" the conch is hidden behind it).
+fn scene(crab: &[&str], body: Rgb, x: i32, conch: bool) -> Vec<Vec<Option<Rgb>>> {
+    let (w, h) = if conch { (CONCH_X as usize + CONCH[0].len(), CONCH.len()) } else { (crab[0].len(), crab.len()) };
+    let mut px = vec![vec![None; w]; h];
+    let top = h - crab.len();
+    for (y, row) in crab.iter().enumerate() {
+        for (i, c) in row.bytes().enumerate() {
+            let cx = x + i as i32;
+            if cx >= 0 && (cx as usize) < w
+                && let Some(p) = crab_px(c, body) {
+                    px[top + y][cx as usize] = Some(p);
+                }
+        }
+    }
+    if conch {
+        for (y, row) in CONCH.iter().enumerate() {
+            for (i, c) in row.bytes().enumerate() {
+                if let Some(p) = conch_px(c) {
+                    px[y][CONCH_X as usize + i] = Some(p);
+                }
+            }
+        }
+    }
+    px
+}
+
+/// Colors and drawings only on a terminal, and never with NO_COLOR.
+fn fancy(stream_is_tty: bool) -> bool {
+    stream_is_tty && env::var_os("NO_COLOR").is_none() && env::var("TERM").map_or(true, |t| t != "dumb")
+}
+
+/// Terminal width (columns), 80 when unknown.
+fn term_width() -> usize {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    for fd in [1, 2, 0] {
+        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
+            return ws.ws_col as usize;
+        }
+    }
+    env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).unwrap_or(80)
+}
+
+/// A picture drawn with half blocks: each terminal row holds two pixel rows.
+fn render(px: &[Vec<Option<Rgb>>]) -> Vec<String> {
+    px.chunks(2)
+        .map(|pair| {
+            let mut l = String::from("  ");
+            for x in 0..pair[0].len() {
+                let (t, b) = (pair[0][x], pair.get(1).and_then(|r| r[x]));
+                match (t, b) {
+                    (None, None) => l.push_str("\x1b[0m "),
+                    (Some((r, g, b)), None) => l.push_str(&format!("\x1b[0m\x1b[38;2;{r};{g};{b}m▀")),
+                    (None, Some((r, g, b))) => l.push_str(&format!("\x1b[0m\x1b[38;2;{r};{g};{b}m▄")),
+                    (Some((r, g, b)), Some((r2, g2, b2))) => {
+                        l.push_str(&format!("\x1b[38;2;{r};{g};{b}m\x1b[48;2;{r2};{g2};{b2}m▀"))
+                    }
+                }
+            }
+            l + RESET
+        })
+        .collect()
+}
+
+/// The crab on top, waving and blinking for a moment, then the title below it.
+fn banner() {
+    let out = io::stdout();
+    if !fancy(out.is_terminal()) {
+        println!("cch {VERSION}");
+        return;
+    }
+    // a new crab color each time
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) as usize;
+    let newcomer = CRAB_COLORS[nanos % CRAB_COLORS.len()];
+    // with room: the orange crab leaves the conch and walks away, another one walks in and settles;
+    // in narrow terminals just the crab waving; nothing below that
+    let w = term_width();
+    let mut shots: Vec<(Vec<Vec<Option<Rgb>>>, u64)> = Vec::new();
+    if w >= 34 {
+        let rest = 9; // peeking out of the conch
+        shots.push((scene(CRAB[0], CRAB_ORANGE, rest, true), 350));
+        for k in 1..=11i32 {
+            shots.push((scene(CRAB[(k % 2) as usize], CRAB_ORANGE, rest - 2 * k, true), 45));
+        }
+        for k in 0..=11i32 {
+            shots.push((scene(CRAB[(k % 2) as usize], newcomer, -13 + 2 * k, true), 45));
+        }
+        for &(f, ms) in DANCE.iter().skip(4) {
+            shots.push((scene(CRAB[f], newcomer, rest, true), ms));
+        }
+    } else if w >= 16 {
+        for &(f, ms) in DANCE {
+            shots.push((scene(CRAB[f], newcomer, 0, false), ms));
+        }
+    }
+    if !shots.is_empty() {
+        let rows = shots[0].0.len().div_ceil(2);
+        let mut o = out.lock();
+        let _ = write!(o, "\x1b[?25l"); // hide the cursor while it plays
+        for (i, (px, ms)) in shots.iter().enumerate() {
+            if i > 0 {
+                let _ = write!(o, "\x1b[{rows}A");
+            }
+            for l in render(px) {
+                let _ = writeln!(o, "{l}\x1b[K");
+            }
+            let _ = o.flush();
+            thread::sleep(Duration::from_millis(*ms));
+        }
+        let _ = write!(o, "\x1b[?25h");
+    }
+    let (r, g, b) = newcomer;
+    // the name spelled out: c(on)ch
+    println!("  {BOLD_ORANGE}c{RESET}{DIM}on{RESET}{BOLD_ORANGE}ch{RESET}  {DIM}{VERSION}{RESET}");
+    println!("  same shell, \x1b[38;2;{r};{g};{b}manother crab{RESET}");
+}
+
+/// The help with commands in orange and descriptions dimmed.
+fn print_help() {
+    if !fancy(io::stdout().is_terminal()) {
+        println!("{HELP}");
+        return;
+    }
+    banner();
+    println!();
+    const COL: usize = 25;
+    for (i, line) in HELP.lines().enumerate() {
+        if i == 0 {
+            // the first line is a plain title; the crab already showed the name
+            println!("  {BOLD}{}{RESET}", line.trim_start_matches("cch - "));
+        } else if line.len() > COL && line.is_char_boundary(COL) && !line[..COL].trim().is_empty() && line[..COL].ends_with("  ") {
+            println!("{ORANGE}{}{RESET}{}", &line[..COL], line[COL..].replace('(', &format!("{DIM}(")).replace(')', &format!("){RESET}")));
+        } else if line.starts_with("  cch") {
+            println!("{ORANGE}{line}{RESET}");
+        } else {
+            println!("{DIM}{line}{RESET}");
+        }
+    }
+}
+
+/// Spinner on stderr while `work` runs (only on a terminal): the crab scuttles back and forth.
+fn with_spinner<T>(msg: &str, work: impl FnOnce() -> T) -> T {
+    if !fancy(io::stderr().is_terminal()) {
+        return work();
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s2 = stop.clone();
+    let msg = msg.to_string();
+    let h = thread::spawn(move || {
+        const TRACK: usize = 6;
+        let mut i = 0usize;
+        while !s2.load(std::sync::atomic::Ordering::Relaxed) {
+            let pos = if (i / TRACK).is_multiple_of(2) { i % TRACK } else { TRACK - 1 - i % TRACK };
+            let legs = if i.is_multiple_of(2) { "▚▞" } else { "▞▚" };
+            eprint!("\r\x1b[2K{}{ORANGE}{legs}{RESET}{}  {DIM}{msg}{RESET}", " ".repeat(pos), " ".repeat(TRACK - pos));
+            i += 1;
+            thread::sleep(Duration::from_millis(120));
+        }
+        eprint!("\r\x1b[2K");
+    });
+    let r = work();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = h.join();
+    r
+}
+
+/// A 5-cell bar for a percentage.
+fn bar(pct: f64) -> String {
+    let full = ((pct / 20.0).round() as usize).min(5);
+    "▰".repeat(full) + &"▱".repeat(5 - full)
+}
+
+/* ---------------- commands ---------------- */
+
+fn color(pct: f64, tty: bool) -> (&'static str, &'static str) {
+    if !tty {
+        return ("", "");
+    }
+    let c = if pct >= 85.0 { "\x1b[31m" } else if pct >= 60.0 { "\x1b[33m" } else { "\x1b[32m" };
+    (c, "\x1b[0m")
+}
+
+/// One round of the usage table. Returns false if there are no accounts.
+fn usage_once(accounts: &Accounts, tty: bool) -> bool {
+    let jobs: Vec<_> = accounts
+        .iter()
+        .map(|(&n, a)| {
+            let d = a.dir.clone();
+            (n, thread::spawn(move || query(&d)))
+        })
+        .collect();
+    let done: Vec<_> = with_spinner(&format!("checking {} account(s)…", accounts.len()), || {
+        jobs.into_iter().map(|(n, h)| (n, h.join().unwrap_or_else(|_| Err("failed".into())))).collect()
+    });
+    let def = default_account();
+    let wname = accounts.values().filter_map(|a| a.name.as_ref()).map(|s| s.len()).max().unwrap_or(0).max(4);
+    let fancy = fancy(tty);
+    // the e-mail column shrinks to fit the terminal (the rest of a row takes about 60 columns)
+    let wmail = term_width().saturating_sub(62 + wname).clamp(12, 34);
+    let (h, z) = if fancy { (DIM, RESET) } else { ("", "") };
+    let wcell = if fancy { 17 } else { 16 };
+    println!("{h}   {:>2}  {:<wname$}  {:<wmail$} {:>wcell$}  {:>wcell$}  login{z}", "no", "name", "account", "5 hours", "7 days");
+    let mut results = Vec::new();
+    for (n, r) in done {
+        let a = &accounts[&n];
+        let mark = match (def == Some(n), fancy) {
+            (true, true) => format!("{ORANGE}*{RESET}"),
+            (true, false) => "*".into(),
+            _ => " ".into(),
+        };
+        let validity = match login(&a.dir) {
+            Some(l) if l.expires > now_ms() => format!("ok, {}", until(l.expires)),
+            Some(_) => "expired".into(),
+            None => "no login".into(),
+        };
+        let mut who = email(&a.dir);
+        if who.chars().count() > wmail {
+            who = who.chars().take(wmail - 1).collect::<String>() + "…";
+        }
+        let name = a.name.as_deref().unwrap_or("");
+        let col = |(u, t): Window| {
+            let (c, z) = color(u, tty && fancy);
+            let reset = t.map(until).unwrap_or_default();
+            if fancy {
+                format!("{c}{} {:>3}%{z} {DIM}{reset:>6}{RESET}", bar(u), u.round() as i64)
+            } else {
+                format!("{:>16}", format!("{:>3}% {:>9}", u.round() as i64, t.map(|t| format!("resets {}", until(t))).unwrap_or_default()))
+            }
+        };
+        match r {
+            Ok(r) => {
+                println!(" {mark} {n:>2}  {name:<wname$}  {who:<wmail$} {}  {}  {validity}", col(r.0), col(r.1));
+                results.push((n, r));
+            }
+            Err(e) => println!(" {mark} {n:>2}  {name:<wname$}  {who:<wmail$} error: {e}"),
+        }
+    }
+    cache_update(&results);
+    if def.is_none() {
+        println!("\nno default account in this Claude dir (cch use N)");
+    }
+    true
+}
+
+fn usage(watch: bool) -> ExitCode {
+    let accounts = load();
+    if accounts.is_empty() {
+        return erro("no accounts registered (cch add 1)");
+    }
+    let tty = io::stdout().is_terminal();
+    if !watch {
+        usage_once(&accounts, tty);
+        return ExitCode::SUCCESS;
+    }
+    loop {
+        let accounts = load();
+        print!("\x1b[2J\x1b[H");
+        let _ = io::stdout().flush();
+        usage_once(&accounts, tty);
+        println!("\nupdated {} · every {WATCH_SECS}s · Ctrl+C to quit", local_time());
+        let _ = io::stdout().flush();
+        thread::sleep(Duration::from_secs(WATCH_SECS));
+    }
+}
+
+fn account_dir(accounts: &Accounts, n: u32) -> PathBuf {
+    accounts[&n].dir.clone()
+}
+
+fn open(n: Option<u32>, args: &[String]) -> ExitCode {
+    // -m/--message "text" becomes the chat's initial prompt (positional, at the end)
+    let mut rest = Vec::new();
+    let mut msg = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-m" | "--message" => match it.next() {
+                Some(m) => msg = Some(m.clone()),
+                None => return erro("-m needs a message: cch -m \"text\""),
+            },
+            _ => rest.push(a.clone()),
+        }
+    }
+    if let Some(m) = msg {
+        rest.push(m);
+    }
+
+    let base = claude_dir();
+    let Some(n) = n.or_else(default_account) else {
+        // no account chosen: claude with the Claude dir's own login
+        return run(Command::new(claude_bin()).args(&rest).env("CLAUDE_CONFIG_DIR", &base).env_remove(HOME_ENV));
+    };
+    let accounts = load();
+    if !accounts.contains_key(&n) {
+        return erro(&format!("account {n} is not registered (cch add {n})"));
+    }
+    let dir = account_dir(&accounts, n);
+    let Some(l) = login(&dir) else {
+        return erro(&format!("account {n} has no login (cch login {n})"));
+    };
+    if let Err(e) = link_shared(&dir, &base) {
+        return erro(&format!("could not share the conversations of {} with account {n}: {e}", base.display()));
+    }
+    if let Err(e) = sync_settings(&dir, &base) {
+        eprintln!("cch: could not copy folder trust and MCP servers to account {n}: {e}");
+    }
+    // claude itself refreshes an expired login on start and keeps it fresh during the chat
+    let state = if l.expires > now_ms() { format!("login valid for {}", until(l.expires)) } else { "login will be refreshed".into() };
+    if fancy(io::stderr().is_terminal()) {
+        // a small crab (orange) moving into the account's shell
+        eprintln!(
+            "\x1b[38;2;217;119;87m▚▞\x1b[0m \x1b[1maccount {}\x1b[0m \x1b[2m{} · {state}\x1b[0m",
+            label(&accounts, n),
+            email(&dir)
+        );
+    } else {
+        eprintln!("cch: account {} ({}), {state}", label(&accounts, n), email(&dir));
+    }
+    run(claude_for(&dir).args(&rest).env(HOME_ENV, &base))
+}
+
+/// Runs claude as a child: cch ignores Ctrl+C (it belongs to claude) and returns its exit code.
+fn run(cmd: &mut Command) -> ExitCode {
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let r = cmd.status();
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+        libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+    }
+    match r {
+        Ok(s) => ExitCode::from(s.code().unwrap_or(1).clamp(0, 255) as u8),
+        Err(e) => erro(&format!("could not run `{}`: {e}", claude_bin())),
+    }
+}
+
+fn use_account(arg: Option<&str>) -> ExitCode {
+    let file = claude_dir().join(".cch-account");
+    let r = match arg {
+        Some(s) => {
+            let accounts = load();
+            match resolve(&accounts, s) {
+                Ok(n) => write_atomic(&file, format!("{n}\n").as_bytes())
+                    .map(|_| println!("default account: {} ({})", label(&accounts, n), email(&accounts[&n].dir))),
+                Err(e) => return erro(&e),
+            }
+        }
+        None => {
+            // also drop the old file name
+            let _ = fs::remove_file(claude_dir().join(".cnh-account"));
+            let _ = fs::remove_file(claude_dir().join(".cct-account"));
+            let _ = fs::remove_file(claude_dir().join(".cct-conta"));
+            match fs::remove_file(&file) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(println!("no default account: claude uses its own login")),
+            }
+        }
+    };
+    r.map_or_else(|e| erro(&e.to_string()), |_| ExitCode::SUCCESS)
+}
+
+fn do_login(n: u32, dir: &Path) -> bool {
+    println!("logging in account {n} at {} - follow the link claude shows", dir.display());
+    let ok = claude_for(dir).args(["auth", "login", "--claudeai"]).status().is_ok_and(|s| s.success());
+    ok && login(dir).is_some()
+}
+
+/// `cch add N [-n alias] [dir]`
+fn add(args: &[String]) -> ExitCode {
+    let Some(n) = args.first().and_then(|s| s.parse::<u32>().ok()).filter(|&n| n > 0) else {
+        return erro("usage: cch add N [-n alias] [dir]");
+    };
+    let (mut name, mut dir) = (None, None);
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--name" | "-n" => match it.next() {
+                Some(v) => name = Some(v.clone()),
+                None => return erro("--name needs a value"),
+            },
+            _ if dir.is_none() => dir = Some(a.clone()),
+            _ => return erro("usage: cch add N [-n alias] [dir]"),
+        }
+    }
+    let mut accounts = load();
+    if let Some(a) = accounts.get(&n) {
+        return erro(&format!("account {n} already exists ({}); to redo the login: cch login {n}", a.dir.display()));
+    }
+    if let Some(name) = &name
+        && let Err(e) = check_alias(&accounts, n, name) {
+            return erro(&e);
+        }
+    let dir = dir.map(PathBuf::from).unwrap_or_else(|| xdg("XDG_DATA_HOME", ".local/share").join(format!("cch/accounts/{n}")));
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return erro(&format!("could not create {}: {e}", dir.display()));
+    }
+    if login(&dir).is_none() && !do_login(n, &dir) {
+        return erro("the login did not finish; nothing was registered");
+    }
+    accounts.insert(n, Account { dir: dir.clone(), name });
+    if let Err(e) = save(&accounts) {
+        return erro(&e.to_string());
+    }
+    println!("account {} registered: {} ({})", label(&accounts, n), email(&dir), dir.display());
+    ExitCode::SUCCESS
+}
+
+fn relogin(s: &str) -> ExitCode {
+    let accounts = load();
+    match resolve(&accounts, s) {
+        Ok(n) if do_login(n, &accounts[&n].dir) => {
+            println!("login of account {} done: {}", label(&accounts, n), email(&accounts[&n].dir));
+            ExitCode::SUCCESS
+        }
+        Ok(_) => erro("the login did not finish"),
+        Err(e) => erro(&e),
+    }
+}
+
+fn remove(s: &str) -> ExitCode {
+    let mut accounts = load();
+    let n = match resolve(&accounts, s) {
+        Ok(n) => n,
+        Err(e) => return erro(&e),
+    };
+    let lbl = label(&accounts, n);
+    let a = accounts.remove(&n).unwrap();
+    match save(&accounts) {
+        Ok(()) => {
+            println!("account {lbl} removed from the registry (the dir {} is kept)", a.dir.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => erro(&e.to_string()),
+    }
+}
+
+/// `cch name ACCH NAME` / `cch name ACCH -`
+fn set_name(acch: &str, name: &str) -> ExitCode {
+    let mut accounts = load();
+    let n = match resolve(&accounts, acch) {
+        Ok(n) => n,
+        Err(e) => return erro(&e),
+    };
+    let new = (name != "-").then(|| name.to_string());
+    if let Some(v) = &new
+        && let Err(e) = check_alias(&accounts, n, v) {
+            return erro(&e);
+        }
+    accounts.get_mut(&n).unwrap().name = new.clone();
+    if let Err(e) = save(&accounts) {
+        return erro(&e.to_string());
+    }
+    match new {
+        Some(v) => println!("account {n} is now called \"{v}\""),
+        None => println!("alias of account {n} removed"),
+    }
+    ExitCode::SUCCESS
+}
+
+fn erro(m: &str) -> ExitCode {
+    eprintln!("cch: {m}");
+    ExitCode::FAILURE
+}
+
+/* ---------------- shell completion ---------------- */
+
+/// Completion description: "user@x.com · 5h 10% · 7d 2%", with "(Nm ago)" when the cache is stale.
+fn describe(email: &str, cached: Option<(f64, f64, i64)>, now: i64) -> String {
+    let Some((h5, d7, at)) = cached else { return email.to_string() };
+    let mut s = format!("{email} · 5h {}% · 7d {}%", h5.round() as i64, d7.round() as i64);
+    if now - at > STALE_MS {
+        s += &format!(" ({}m ago)", (now - at) / 60_000);
+    }
+    s
+}
+
+/// Fish-style candidates ("value\tdescription"), from files only (never calls claude).
+fn complete(only_accounts: bool) {
+    let accounts = load();
+    let cache = read_json(&cache_file()).unwrap_or(Value::Null);
+    let now = now_ms();
+    let mut out = String::new();
+    if !only_accounts {
+        for (s, d) in SUBS {
+            out += &format!("{s}\t{d}\n");
+        }
+    }
+    for (n, a) in &accounts {
+        let c = &cache[n.to_string()];
+        let cached = (|| Some((c["five_hour"].as_f64()?, c["seven_day"].as_f64()?, c["at"].as_i64()?)))();
+        let d = describe(&email(&a.dir), cached, now);
+        out += &format!("{n}\t{d}\n");
+        if let Some(name) = &a.name {
+            out += &format!("{name}\t{d}\n");
+        }
+    }
+    print!("{out}");
+}
+
+const FISH: &str = r#"# cch completion for fish: cch completion fish | source
+complete -c cch -f
+complete -c cch -n '__fish_use_subcommand' -a '(cch __complete)'
+complete -c cch -n '__fish_seen_subcommand_from use login remove name; and __fish_is_nth_token 2' -a '(cch __complete accounts)'
+complete -c cch -n '__fish_seen_subcommand_from add' -F
+complete -c cch -n '__fish_seen_subcommand_from completion; and __fish_is_nth_token 2' -a 'fish bash zsh'
+complete -c cch -s m -l message -r -d 'open the chat sending this message'
+complete -c cch -s w -l watch -d 'watch usage, refresh every 60s'
+complete -c cch -l usage -d 'show usage of all accounts'
+complete -c cch -s u -l upgrade -d 'upgrade to the latest release'
+complete -c cch -s v -l version -d 'print the version'
+complete -c cch -s h -l help -d 'show help'
+complete -c cch -s c -l continue -d 'continue the last conversation'
+complete -c cch -s r -l resume -d 'resume a conversation'
+complete -c cch -l model -r -d 'model to use'
+"#;
+
+const BASH: &str = r#"# cch completion for bash: eval "$(cch completion bash)"
+_cch() {
+  local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} sub=${COMP_WORDS[1]}
+  COMPREPLY=()
+  case $prev in -m|--message|--model) return;; esac
+  if [[ $cur == -* ]]; then
+    COMPREPLY=($(compgen -W "-m --message -w --watch --usage -u --upgrade -v --version -h --help -c --continue -r --resume --model" -- "$cur"))
+  elif [[ $COMP_CWORD -eq 1 ]]; then
+    COMPREPLY=($(compgen -W "$(cch __complete | cut -f1)" -- "$cur"))
+  elif [[ $COMP_CWORD -eq 2 ]]; then
+    case $sub in
+      use|login|remove|name) COMPREPLY=($(compgen -W "$(cch __complete accounts | cut -f1)" -- "$cur"));;
+      completion) COMPREPLY=($(compgen -W "fish bash zsh" -- "$cur"));;
+      add) compopt -o dirnames 2>/dev/null;;
+    esac
+  elif [[ $sub == add ]]; then
+    compopt -o dirnames 2>/dev/null
+    COMPREPLY=($(compgen -d -- "$cur"))
+  fi
+}
+complete -F _cch cch
+"#;
+
+const ZSH: &str = r#"# cch completion for zsh: eval "$(cch completion zsh)"  (after compinit)
+_cch() {
+  local -a c
+  case $words[CURRENT-1] in -m|--message|--model) return;; esac
+  if [[ $words[CURRENT] == -* ]]; then
+    c=('-m:open the chat sending a message' '--message:open the chat sending a message' '-w:watch usage' '--watch:watch usage' '--usage:show usage' '-u:upgrade cch' '--upgrade:upgrade cch' '-v:print the version' '--version:print the version' '-h:show help' '--help:show help' '-c:continue the last conversation' '--continue:continue the last conversation' '-r:resume a conversation' '--resume:resume a conversation' '--model:model to use')
+    _describe option c
+  elif (( CURRENT == 2 )); then
+    c=("${(@f)$(cch __complete | tr '\t' ':')}")
+    _describe 'account or command' c
+  elif (( CURRENT == 3 )); then
+    case $words[2] in
+      use|login|remove|name) c=("${(@f)$(cch __complete accounts | tr '\t' ':')}"); _describe account c;;
+      completion) c=(fish bash zsh); _describe shell c;;
+      add) _files -/;;
+    esac
+  elif [[ $words[2] == add ]]; then
+    _files -/
+  fi
+}
+compdef _cch cch
+"#;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const REPO: &str = "campos2504/cch";
+
+/// "0.10.1" > "0.9.3": compares the dotted numbers.
+fn is_newer(latest: &str, current: &str) -> bool {
+    let parse = |v: &str| v.trim_start_matches('v').split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    parse(latest) > parse(current)
+}
+
+/// Checks the latest GitHub release and, if newer, reruns the installer into the dir of this binary.
+fn upgrade() -> ExitCode {
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let latest = Command::new("curl")
+        .args(["-fsSL", "-H", "Accept: application/vnd.github+json", &url])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+        .and_then(|v| v["tag_name"].as_str().map(|t| t.trim_start_matches('v').to_string()));
+    let Some(latest) = latest else {
+        return erro("could not check the latest release (is curl installed and GitHub reachable?)");
+    };
+    if !is_newer(&latest, VERSION) {
+        println!("cch {VERSION} is up to date");
+        return ExitCode::SUCCESS;
+    }
+    println!("upgrading cch {VERSION} -> {latest}");
+    let script = format!("curl -fsSL https://raw.githubusercontent.com/{REPO}/main/install.sh | sh");
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", &script]);
+    if let Some(dir) = env::current_exe().ok().and_then(|p| p.canonicalize().ok()).and_then(|p| p.parent().map(Path::to_path_buf)) {
+        cmd.env("CCH_INSTALL_DIR", dir);
+    }
+    match cmd.status() {
+        Ok(s) if s.success() => ExitCode::SUCCESS,
+        _ => erro("upgrade failed"),
+    }
+}
+
+fn main() -> ExitCode {
+    let a: Vec<String> = env::args().skip(1).collect();
+    let arg = |i: usize| a.get(i).map(String::as_str);
+    let Some(first) = arg(0) else { return usage(false) };
+    match first {
+        "-w" | "--watch" => usage(true),
+        "usage" | "--usage" => usage(a[1..].iter().any(|x| x == "-w" || x == "--watch")),
+        "help" | "-h" | "--help" => {
+            print_help();
+            ExitCode::SUCCESS
+        }
+        "version" | "-v" | "--version" => {
+            banner();
+            ExitCode::SUCCESS
+        }
+        "upgrade" | "-u" | "--upgrade" => upgrade(),
+        "use" => match arg(1) {
+            Some(s) => use_account(Some(s)),
+            None => erro("usage: cch use ACCOUNT"),
+        },
+        "unset" => use_account(None),
+        "add" => add(&a[1..]),
+        "login" => arg(1).map_or_else(|| erro("usage: cch login ACCOUNT"), relogin),
+        "remove" => arg(1).map_or_else(|| erro("usage: cch remove ACCOUNT"), remove),
+        "name" => match (arg(1), arg(2)) {
+            (Some(x), Some(y)) => set_name(x, y),
+            _ => erro("usage: cch name ACCOUNT NAME  (NAME \"-\" removes the alias)"),
+        },
+        "completion" => match arg(1) {
+            Some(sh @ ("fish" | "bash" | "zsh")) => {
+                print!("{}", match sh { "fish" => FISH, "bash" => BASH, _ => ZSH });
+                ExitCode::SUCCESS
+            }
+            _ => erro("usage: cch completion fish|bash|zsh"),
+        },
+        "__complete" => {
+            complete(arg(1) == Some("accounts"));
+            ExitCode::SUCCESS
+        }
+        s if s.starts_with('-') => open(None, &a),
+        s => match resolve(&load(), s) {
+            Ok(n) => open(Some(n), &a[1..]),
+            Err(e) => erro(&e),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Accounts {
+        let v = json!({"1": {"dir": "/a", "name": "personal"}, "2": {"dir": "/b"}, "x": {"dir": "/c"}});
+        parse_registry(&v)
+    }
+
+    #[test]
+    fn iso_dates() {
+        assert_eq!(iso_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(iso_ms("2026-11-27T16:50:00.385Z"), Some(1795798200385));
+        assert_eq!(iso_ms("2026-11-27T13:50:00.385-03:00"), Some(1795798200385));
+        assert_eq!(iso_ms("2026-11-27T16:50:00.5+00:00"), Some(1795798200500));
+    }
+
+    #[test]
+    fn old_registry_migration() {
+        let a = parse_registry(&json!({"1": "/dir1", "3": "/dir3", "bad": "/x"}));
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[&1].dir, PathBuf::from("/dir1"));
+        assert_eq!(a[&3].name, None);
+    }
+
+    #[test]
+    fn new_registry() {
+        let a = sample();
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[&1].name.as_deref(), Some("personal"));
+        assert_eq!(a[&2].name, None);
+    }
+
+    #[test]
+    fn alias_validation() {
+        let a = sample();
+        assert!(check_alias(&a, 2, "work-2_x").is_ok());
+        assert!(check_alias(&a, 1, "personal").is_ok()); // same account keeps its alias
+        assert!(check_alias(&a, 2, "personal").is_err()); // taken by another
+        for bad in ["", "Work", "a b", "123", "usage", "use", "completion", "remove", "upgrade", "version", &"a".repeat(33)] {
+            assert!(check_alias(&a, 2, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn alias_resolution() {
+        let a = sample();
+        assert_eq!(resolve(&a, "1"), Ok(1));
+        assert_eq!(resolve(&a, "personal"), Ok(1));
+        assert!(resolve(&a, "7").is_err());
+        assert!(resolve(&a, "nobody").is_err());
+    }
+
+    #[test]
+    fn completion_description() {
+        let now = 100 * 60_000;
+        assert_eq!(describe("a@x", None, now), "a@x");
+        assert_eq!(describe("a@x", Some((10.4, 2.0, now)), now), "a@x · 5h 10% · 7d 2%");
+        assert_eq!(describe("a@x", Some((10.0, 2.0, now - 12 * 60_000)), now), "a@x · 5h 10% · 7d 2% (12m ago)");
+    }
+
+    #[test]
+    fn version_compare() {
+        assert!(is_newer("0.2.0", "0.1.9"));
+        assert!(is_newer("v0.10.0", "0.9.3"));
+        assert!(!is_newer("0.1.0", "0.1.0"));
+        assert!(!is_newer("0.1.0", "0.2.0"));
+    }
+
+    #[test]
+    fn shared_links() {
+        let t = env::temp_dir().join(format!("cch-test-links-{}", std::process::id()));
+        let (base, acch) = (t.join("base"), t.join("acch"));
+        fs::create_dir_all(base.join("projects")).unwrap();
+        fs::write(base.join("settings.json"), "{}").unwrap();
+        fs::create_dir_all(acch.join("projects")).unwrap();
+        fs::write(acch.join("projects/old"), "x").unwrap();
+        fs::write(acch.join(".credentials.json"), "{}").unwrap();
+        link_shared(&acch, &base).unwrap();
+        link_shared(&acch, &base).unwrap(); // idempotent
+        assert_eq!(fs::read_link(acch.join("projects")).unwrap(), base.join("projects"));
+        assert!(acch.join("projects.cch-bak/old").exists());
+        assert_eq!(fs::read_link(acch.join("settings.json")).unwrap(), base.join("settings.json"));
+        assert!(base.join("history.jsonl").is_file());
+        assert!(fs::symlink_metadata(acch.join("CLAUDE.md")).is_err()); // user has none: not linked
+        assert!(!fs::symlink_metadata(acch.join(".credentials.json")).unwrap().file_type().is_symlink());
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn settings_merge() {
+        let base = json!({
+            "mcpServers": {"gh": {"command": "gh-mcp"}},
+            "oauthAccount": {"emailAddress": "session@x"},
+            "projects": {"/w": {"hasTrustDialogAccepted": true, "allowedTools": ["Bash(ls)"],
+                                "mcpServers": {"db": {"command": "db"}}, "lastCost": 9}}
+        });
+        let mut acch = json!({
+            "oauthAccount": {"emailAddress": "acch@x"},
+            "projects": {"/w": {"allowedTools": ["Read"], "lastCost": 1}}
+        });
+        assert!(merge_settings(&base, &mut acch));
+        assert_eq!(acch["oauthAccount"]["emailAddress"], "acch@x");
+        assert_eq!(acch["mcpServers"]["gh"]["command"], "gh-mcp");
+        let w = &acch["projects"]["/w"];
+        assert_eq!(w["hasTrustDialogAccepted"], true);
+        assert_eq!(w["allowedTools"], json!(["Read", "Bash(ls)"]));
+        assert_eq!(w["mcpServers"]["db"]["command"], "db");
+        assert_eq!(w["lastCost"], 1);
+        assert!(!merge_settings(&base, &mut acch)); // nothing new the second time
+    }
+
+    #[test]
+    fn rewritten_shared_file() {
+        let t = env::temp_dir().join(format!("cch-test-rewrite-{}", std::process::id()));
+        let (base, acch) = (t.join("base"), t.join("acch"));
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(acch.join("projects")).unwrap();
+        fs::write(base.join("settings.json"), "old").unwrap();
+        link_shared(&acch, &base).unwrap();
+        // claude rewrites settings.json in the account dir: the link becomes a newer real file
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::remove_file(acch.join("settings.json")).unwrap();
+        fs::write(acch.join("settings.json"), "new").unwrap();
+        link_shared(&acch, &base).unwrap();
+        assert_eq!(fs::read_to_string(base.join("settings.json")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(base.join("settings.json.cch-bak")).unwrap(), "old");
+        assert_eq!(fs::read_link(acch.join("settings.json")).unwrap(), base.join("settings.json"));
+        // a dir backup that already exists gets the next free name
+        fs::remove_file(acch.join("projects")).unwrap();
+        fs::create_dir_all(acch.join("projects")).unwrap();
+        fs::write(acch.join("projects/x"), "x").unwrap();
+        link_shared(&acch, &base).unwrap();
+        assert!(acch.join("projects.cch-bak.2/x").exists() || acch.join("projects.cch-bak/x").exists());
+        fs::remove_dir_all(&t).unwrap();
+    }
+}
