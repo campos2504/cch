@@ -1218,6 +1218,11 @@ fn is_newer(latest: &str, current: &str) -> bool {
 
 /// Checks the latest GitHub release and, if newer, reruns the installer into the dir of this binary.
 fn upgrade() -> ExitCode {
+    // installed by Homebrew: the binary belongs to brew, which upgrades it
+    if env::current_exe().and_then(|e| e.canonicalize()).is_ok_and(|e| e.components().any(|c| c.as_os_str() == "Cellar")) {
+        println!("cch was installed with Homebrew; upgrade it with:  brew upgrade cch");
+        return ExitCode::SUCCESS;
+    }
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let latest = Command::new("curl")
         .args(["-fsSL", "-H", "Accept: application/vnd.github+json", &url])

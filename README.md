@@ -44,7 +44,15 @@ The conversation is the shell and stays put. The account is the crab that moves 
 
 ## Installation
 
-### Install script (recommended)
+### Homebrew (Linux and macOS)
+
+```sh
+brew install campos2504/tap/cch
+```
+
+Completions for bash, zsh and fish are installed automatically. Upgrade with `brew upgrade cch`.
+
+### Install script
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/campos2504/cch/main/install.sh | sh
@@ -92,9 +100,11 @@ cch --version
 cch upgrade
 ```
 
-This checks the latest release and, if it is newer, reinstalls into the same directory.
+This checks the latest release and, if it is newer, reinstalls into the same directory. If you installed with Homebrew, use `brew upgrade cch` instead.
 
 ### Uninstall
+
+With Homebrew: `brew uninstall cch`. Otherwise:
 
 ```sh
 rm ~/.local/bin/cch
