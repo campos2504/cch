@@ -26,6 +26,9 @@ cch - open Claude Code with another account, no re-login, same conversation
   cch 3 | cch work       open Claude on account 3 (number or alias)
   cch 3 -c               continue this folder's last conversation on account 3
   cch 3 -m \"text\"        open the chat already sending a message (-m, --message)
+  cch opus | cch 3 -os -c
+                         pick the model: opus/-os, sonnet/-st, haiku/-hu, fable/-fe
+                         (= --model ALIAS: claude picks the latest version)
   cch [options]          open on the default account; options go straight to claude
                          (-c, --resume ID, --model ...)
   cch use 3              set the default account (for this Claude dir)
@@ -42,6 +45,60 @@ cch - open Claude Code with another account, no re-login, same conversation
 
 Conversations live in the Claude dir in use ($CLAUDE_CONFIG_DIR or ~/.claude):
 each account dir links its history there, so the account only changes who pays. Registry: ~/.config/cch/accounts.json";
+
+/// Model shortcuts (word, flag = first and last letter): `cch opus` = `cch -os` = `cch --model opus`.
+/// claude resolves the alias to the latest version of the model.
+const MODELS: &[(&str, &str, &str)] = &[
+    ("opus", "-os", "model: Opus"),
+    ("sonnet", "-st", "model: Sonnet"),
+    ("haiku", "-hu", "model: Haiku"),
+    ("fable", "-fe", "model: Fable"),
+];
+
+fn is_model(s: &str) -> bool {
+    MODELS.iter().any(|(m, _, _)| *m == s)
+}
+
+fn model_flag(s: &str) -> Option<&'static str> {
+    MODELS.iter().find(|(_, f, _)| *f == s).map(|(m, _, _)| *m)
+}
+
+/// Splits `[ACCOUNT] [MODEL] [claude args...]` (account and model in any order) into the account and the
+/// args for claude, with the model (word or -os/-st/-hu/-fe anywhere) as `--model`. An alias wins over a
+/// model word of the same name.
+fn target(accounts: &Accounts, a: &[String]) -> Result<(Option<u32>, Vec<String>), String> {
+    let (mut n, mut model, mut i) = (None, None::<String>, 0);
+    while let Some(s) = a.get(i).filter(|s| !s.starts_with('-')) {
+        match resolve(accounts, s) {
+            Ok(x) if n.is_none() => n = Some(x),
+            _ if model.is_none() && is_model(s) => model = Some(s.clone()),
+            Err(e) if i == 0 => return Err(e),
+            // anything else goes to claude (e.g. a prompt)
+            _ => break,
+        }
+        i += 1;
+    }
+    let mut rest = Vec::new();
+    let mut it = a[i..].iter();
+    while let Some(s) = it.next() {
+        if let Some(m) = model_flag(s) {
+            if let Some(old) = model.replace(m.to_string()) {
+                return Err(format!("only one model: {old} or {m}?"));
+            }
+            continue;
+        }
+        rest.push(s.clone());
+        // the value of -m/--message is text, never a shortcut
+        if matches!(s.as_str(), "-m" | "--message")
+            && let Some(v) = it.next() {
+                rest.push(v.clone());
+            }
+    }
+    if let Some(m) = model {
+        rest.splice(0..0, ["--model".to_string(), m]);
+    }
+    Ok((n, rest))
+}
 
 const SUBS: &[(&str, &str)] = &[
     ("usage", "usage of all accounts"),
@@ -199,6 +256,9 @@ fn check_alias(accounts: &Accounts, n: u32, name: &str) -> Result<(), String> {
     }
     if SUBS.iter().any(|(s, _)| *s == name) {
         return Err(format!("\"{name}\" is a subcommand name"));
+    }
+    if is_model(name) {
+        return Err(format!("\"{name}\" is a model shortcut"));
     }
     if let Some((o, _)) = accounts.iter().find(|&(&o, a)| o != n && a.name.as_deref() == Some(name)) {
         return Err(format!("alias \"{name}\" is already used by account {o}"));
@@ -1128,7 +1188,7 @@ fn complete(only_accounts: bool) {
     let now = now_ms();
     let mut out = String::new();
     if !only_accounts {
-        for (s, d) in SUBS {
+        for (s, d) in SUBS.iter().copied().chain(MODELS.iter().map(|&(m, _, d)| (m, d))) {
             out += &format!("{s}\t{d}\n");
         }
     }
@@ -1150,6 +1210,11 @@ complete -c cch -n '__fish_use_subcommand' -a '(cch __complete)'
 complete -c cch -n '__fish_seen_subcommand_from use login remove name; and __fish_is_nth_token 2' -a '(cch __complete accounts)'
 complete -c cch -n '__fish_seen_subcommand_from add' -F
 complete -c cch -n '__fish_seen_subcommand_from completion; and __fish_is_nth_token 2' -a 'fish bash zsh'
+complete -c cch -n '__fish_is_nth_token 2; and not __fish_seen_subcommand_from use login remove name add completion' -a 'opus sonnet haiku fable'
+complete -c cch -o os -d 'model: Opus'
+complete -c cch -o st -d 'model: Sonnet'
+complete -c cch -o hu -d 'model: Haiku'
+complete -c cch -o fe -d 'model: Fable'
 complete -c cch -s m -l message -r -d 'open the chat sending this message'
 complete -c cch -s w -l watch -d 'watch usage, refresh every 60s'
 complete -c cch -l usage -d 'show usage of all accounts'
@@ -1167,7 +1232,7 @@ _cch() {
   COMPREPLY=()
   case $prev in -m|--message|--model) return;; esac
   if [[ $cur == -* ]]; then
-    COMPREPLY=($(compgen -W "-m --message -w --watch --usage -u --upgrade -v --version -h --help -c --continue -r --resume --model" -- "$cur"))
+    COMPREPLY=($(compgen -W "-os -st -hu -fe -m --message -w --watch --usage -u --upgrade -v --version -h --help -c --continue -r --resume --model" -- "$cur"))
   elif [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=($(compgen -W "$(cch __complete | cut -f1)" -- "$cur"))
   elif [[ $COMP_CWORD -eq 2 ]]; then
@@ -1175,6 +1240,7 @@ _cch() {
       use|login|remove|name) COMPREPLY=($(compgen -W "$(cch __complete accounts | cut -f1)" -- "$cur"));;
       completion) COMPREPLY=($(compgen -W "fish bash zsh" -- "$cur"));;
       add) compopt -o dirnames 2>/dev/null;;
+      *) COMPREPLY=($(compgen -W "opus sonnet haiku fable" -- "$cur"));;
     esac
   elif [[ $sub == add ]]; then
     compopt -o dirnames 2>/dev/null
@@ -1189,7 +1255,7 @@ _cch() {
   local -a c
   case $words[CURRENT-1] in -m|--message|--model) return;; esac
   if [[ $words[CURRENT] == -* ]]; then
-    c=('-m:open the chat sending a message' '--message:open the chat sending a message' '-w:watch usage' '--watch:watch usage' '--usage:show usage' '-u:upgrade cch' '--upgrade:upgrade cch' '-v:print the version' '--version:print the version' '-h:show help' '--help:show help' '-c:continue the last conversation' '--continue:continue the last conversation' '-r:resume a conversation' '--resume:resume a conversation' '--model:model to use')
+    c=('-os:model\: Opus' '-st:model\: Sonnet' '-hu:model\: Haiku' '-fe:model\: Fable' '-m:open the chat sending a message' '--message:open the chat sending a message' '-w:watch usage' '--watch:watch usage' '--usage:show usage' '-u:upgrade cch' '--upgrade:upgrade cch' '-v:print the version' '--version:print the version' '-h:show help' '--help:show help' '-c:continue the last conversation' '--continue:continue the last conversation' '-r:resume a conversation' '--resume:resume a conversation' '--model:model to use')
     _describe option c
   elif (( CURRENT == 2 )); then
     c=("${(@f)$(cch __complete | tr '\t' ':')}")
@@ -1199,6 +1265,7 @@ _cch() {
       use|login|remove|name) c=("${(@f)$(cch __complete accounts | tr '\t' ':')}"); _describe account c;;
       completion) c=(fish bash zsh); _describe shell c;;
       add) _files -/;;
+      *) c=(opus sonnet haiku fable); _describe model c;;
     esac
   elif [[ $words[2] == add ]]; then
     _files -/
@@ -1290,9 +1357,8 @@ fn main() -> ExitCode {
             complete(arg(1) == Some("accounts"));
             ExitCode::SUCCESS
         }
-        s if s.starts_with('-') => open(None, &a),
-        s => match resolve(&load(), s) {
-            Ok(n) => open(Some(n), &a[1..]),
+        _ => match target(&load(), &a) {
+            Ok((n, rest)) => open(n, &rest),
             Err(e) => erro(&e),
         },
     }
@@ -1305,6 +1371,24 @@ mod tests {
     fn sample() -> Accounts {
         let v = json!({"1": {"dir": "/a", "name": "personal"}, "2": {"dir": "/b"}, "x": {"dir": "/c"}});
         parse_registry(&v)
+    }
+
+    #[test]
+    fn model_shortcuts() {
+        let a = sample();
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(target(&a, &v(&["opus", "-c"])), Ok((None, v(&["--model", "opus", "-c"]))));
+        assert_eq!(target(&a, &v(&["2", "sonnet", "-c"])), Ok((Some(2), v(&["--model", "sonnet", "-c"]))));
+        assert_eq!(target(&a, &v(&["haiku", "personal"])), Ok((Some(1), v(&["--model", "haiku"]))));
+        assert_eq!(target(&a, &v(&["2", "hello"])), Ok((Some(2), v(&["hello"]))));
+        assert_eq!(target(&a, &v(&["-c"])), Ok((None, v(&["-c"]))));
+        assert!(target(&a, &v(&["nope"])).is_err());
+        assert_eq!(target(&a, &v(&["-os", "-c"])), Ok((None, v(&["--model", "opus", "-c"]))));
+        assert_eq!(target(&a, &v(&["2", "-c", "-hu"])), Ok((Some(2), v(&["--model", "haiku", "-c"]))));
+        assert_eq!(target(&a, &v(&["-fe", "-m", "-st"])), Ok((None, v(&["--model", "fable", "-m", "-st"]))));
+        assert!(target(&a, &v(&["opus", "-st"])).is_err());
+        assert!(target(&a, &v(&["-os", "-hu"])).is_err());
+        assert!(check_alias(&a, 2, "opus").is_err());
     }
 
     #[test]

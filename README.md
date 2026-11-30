@@ -159,6 +159,21 @@ cch <COMMAND> [ARGS]
 
 `ACCOUNT` is an account number or name. Any other options are passed straight to `claude`, so everything Claude Code accepts works: `-c`, `--resume <id>`, `--model <name>`, and so on.
 
+Pick the model up front with a word or a short flag (first and last letter); it becomes `--model ALIAS`, so Claude Code uses the latest version of that model:
+
+| word | flag | model |
+|---|---|---|
+| `opus` | `-os` | Opus |
+| `sonnet` | `-st` | Sonnet |
+| `haiku` | `-hu` | Haiku |
+| `fable` | `-fe` | Fable |
+
+```
+cch opus -c          # default account, Opus, continue the last conversation
+cch 3 -st            # account 3, Sonnet
+cch work -hu -m "hi" # account "work", Haiku, sending a message
+```
+
 ### Opening a chat
 
 | Command | Description |
@@ -168,6 +183,7 @@ cch <COMMAND> [ARGS]
 | `cch 2 -c` | Continue this folder's last conversation on account 2 |
 | `cch 2 --resume` | Pick a conversation to resume on account 2 |
 | `cch 2 -m "text"` | Open the chat and send a first message (`-m`, `--message`) |
+| `cch 2 opus` / `cch 2 -os` | Open account 2 on the latest Opus (also `sonnet`/`-st`, `haiku`/`-hu`, `fable`/`-fe`) |
 | `cch -c` | Same as above, on the default account |
 
 ### Managing accounts
