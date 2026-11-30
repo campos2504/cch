@@ -7,7 +7,7 @@
 // Usage (5h/7d) is read through claude itself (get_usage), which also refreshes the account's login.
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, BufRead, BufReader, IsTerminal, Write},
     os::unix::process::CommandExt,
@@ -344,16 +344,135 @@ fn merge_settings(base: &Value, acch: &mut Value) -> bool {
     *acch != before
 }
 
-/// Brings the per-folder settings of the Claude dir in use into the account dir.
-fn sync_settings(acch: &Path, base: &Path) -> io::Result<()> {
-    let (bf, af) = (claude_json(base), acch.join(".claude.json"));
-    let (Some(b), Some(mut a)) = (read_json(&bf), read_json(&af)) else { return Ok(()) };
-    if merge_settings(&b, &mut a) {
-        let mode = fs::metadata(&af)?.permissions();
-        let tmp = acch.join(format!(".claude.json.cch-tmp.{}", std::process::id()));
-        fs::write(&tmp, serde_json::to_vec_pretty(&a).map_err(io::Error::other)?)?;
+/// MCP servers of a `.claude.json`: "name" (user scope) and "folder\tname" (one folder).
+fn mcp_names(v: &Value) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = v["mcpServers"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    if let Some(projects) = v["projects"].as_object() {
+        for (path, p) in projects {
+            if let Some(m) = p["mcpServers"].as_object() {
+                out.extend(m.keys().map(|k| format!("{path}\t{k}")));
+            }
+        }
+    }
+    out
+}
+
+fn mcp_get(v: &Value, key: &str) -> Option<Value> {
+    match key.split_once('\t') {
+        Some((path, name)) => v["projects"][path]["mcpServers"].get(name).cloned(),
+        None => v["mcpServers"].get(key).cloned(),
+    }
+}
+
+/// Sets (Some) or removes (None) one MCP server.
+fn mcp_set(v: &mut Value, key: &str, cfg: Option<Value>) {
+    let Some(root) = v.as_object_mut() else { return };
+    let (holder, name) = match key.split_once('\t') {
+        Some((path, name)) => {
+            let projects = root.entry("projects").or_insert_with(|| json!({}));
+            let Some(p) = projects.as_object_mut() else { return };
+            (p.entry(path.to_string()).or_insert_with(|| json!({})), name)
+        }
+        None => (&mut *v, key),
+    };
+    let Some(holder) = holder.as_object_mut() else { return };
+    match cfg {
+        Some(c) => {
+            if let Some(m) = holder.entry("mcpServers").or_insert_with(|| json!({})).as_object_mut() {
+                m.insert(name.to_string(), c);
+            }
+        }
+        None => {
+            if let Some(m) = holder.get_mut("mcpServers").and_then(Value::as_object_mut) {
+                m.remove(name);
+            }
+        }
+    }
+}
+
+/// Three-way sync of MCP servers between an account and the Claude dir in use. `seen` is what both
+/// had at the last sync: a server added in the account goes to the base, one removed in the account
+/// is removed from the base and one removed elsewhere (gone from the base) is removed from the account.
+/// With `write_acch` false (another account, maybe running) the account is only read; pending removals
+/// stay in `seen` until that account is opened.
+fn sync_mcp(acch: &mut Value, base: &mut Value, seen: &mut BTreeSet<String>, write_acch: bool) {
+    let (a, b) = (mcp_names(acch), mcp_names(base));
+    for k in seen.iter() {
+        match (a.contains(k), b.contains(k)) {
+            (false, true) => mcp_set(base, k, None),
+            (true, false) if write_acch => mcp_set(acch, k, None),
+            _ => {}
+        }
+    }
+    for k in a.iter().filter(|k| !seen.contains(*k) && !b.contains(*k)) {
+        mcp_set(base, k, mcp_get(acch, k));
+    }
+    let (a, b) = (mcp_names(acch), mcp_names(base));
+    *seen = a.into_iter().filter(|k| b.contains(k) || seen.contains(k)).collect();
+}
+
+/// `<account dir>/.cch-sync.json`: MCP servers already synced, per Claude dir in use.
+fn seen_file(acch: &Path) -> PathBuf {
+    acch.join(".cch-sync.json")
+}
+
+fn load_seen(acch: &Path, base: &Path) -> BTreeSet<String> {
+    let v = read_json(&seen_file(acch)).unwrap_or(Value::Null);
+    v[base.to_string_lossy().as_ref()]["mcp"].as_array().map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+fn save_seen(acch: &Path, base: &Path, seen: &BTreeSet<String>) -> io::Result<()> {
+    let file = seen_file(acch);
+    let mut v = read_json(&file).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    v[base.to_string_lossy().as_ref()] = json!({"mcp": seen});
+    write_atomic(&file, &serde_json::to_vec_pretty(&v).map_err(io::Error::other)?)
+}
+
+/// Rewrites a `.claude.json` keeping its permissions; atomic, so a running claude never reads half a file.
+fn write_claude_json(file: &Path, v: &Value) -> io::Result<()> {
+    let mode = fs::metadata(file).map(|m| m.permissions()).ok();
+    let tmp = file.with_file_name(format!(".claude.json.cch-tmp.{}", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec_pretty(v).map_err(io::Error::other)?)?;
+    if let Some(mode) = mode {
         fs::set_permissions(&tmp, mode)?;
-        fs::rename(tmp, af)?;
+    }
+    fs::rename(tmp, file)
+}
+
+/// Before opening account `n`: MCP servers added or removed in any account reach the Claude dir in use,
+/// then folder trust, approvals and MCP servers of the Claude dir in use go into account `n`.
+fn sync_settings(accounts: &Accounts, n: u32, base: &Path) -> io::Result<()> {
+    let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y);
+    let bf = claude_json(base);
+    let mut b = read_json(&bf).unwrap_or_else(|| json!({}));
+    let before = b.clone();
+    let mut target = None;
+    for (&m, acc) in accounts {
+        let af = acc.dir.join(".claude.json");
+        if same(&acc.dir, base) {
+            continue;
+        }
+        let Some(mut a) = read_json(&af) else { continue };
+        let mut seen = load_seen(&acc.dir, base);
+        sync_mcp(&mut a, &mut b, &mut seen, m == n);
+        if m == n {
+            target = Some((af, a, seen));
+        } else {
+            save_seen(&acc.dir, base, &seen)?;
+        }
+    }
+    if b != before {
+        write_claude_json(&bf, &b)?;
+    }
+    if let Some((af, mut a, _)) = target {
+        let original = read_json(&af);
+        merge_settings(&b, &mut a);
+        if original.as_ref() != Some(&a) {
+            write_claude_json(&af, &a)?;
+        }
+        // after the merge the account has everything the base has
+        let seen: BTreeSet<String> = mcp_names(&a).intersection(&mcp_names(&b)).cloned().collect();
+        save_seen(&accounts[&n].dir, base, &seen)?;
     }
     Ok(())
 }
@@ -1001,8 +1120,8 @@ fn open(n: Option<u32>, args: &[String]) -> ExitCode {
     if let Err(e) = link_shared(&dir, &base) {
         return erro(&format!("could not share the conversations of {} with account {n}: {e}", base.display()));
     }
-    if let Err(e) = sync_settings(&dir, &base) {
-        eprintln!("cch: could not copy folder trust and MCP servers to account {n}: {e}");
+    if let Err(e) = sync_settings(&accounts, n, &base) {
+        eprintln!("cch: could not sync folder trust and MCP servers with account {n}: {e}");
     }
     // claude itself refreshes an expired login on start and keeps it fresh during the chat
     let state = if l.expires > now_ms() { format!("login valid for {}", until(l.expires)) } else { "login will be refreshed".into() };
@@ -1492,6 +1611,37 @@ mod tests {
         assert_eq!(w["mcpServers"]["db"]["command"], "db");
         assert_eq!(w["lastCost"], 1);
         assert!(!merge_settings(&base, &mut acch)); // nothing new the second time
+    }
+
+    #[test]
+    fn mcp_three_way() {
+        let cfg = |c: &str| json!({"command": c});
+        // first sync: a server added in the account goes to the base
+        let mut a3 = json!({"mcpServers": {"posthog": cfg("ph")}, "projects": {"/w": {"mcpServers": {"db": cfg("db")}}}});
+        let mut base = json!({});
+        let mut s3 = BTreeSet::new();
+        sync_mcp(&mut a3, &mut base, &mut s3, true);
+        assert_eq!(base["mcpServers"]["posthog"], cfg("ph"));
+        assert_eq!(base["projects"]["/w"]["mcpServers"]["db"], cfg("db"));
+        assert_eq!(s3.len(), 2);
+        // another account gets it from the base
+        let mut a1 = json!({});
+        let mut s1 = BTreeSet::new();
+        sync_mcp(&mut a1, &mut base, &mut s1, true);
+        merge_settings(&base, &mut a1);
+        assert_eq!(a1["mcpServers"]["posthog"], cfg("ph"));
+        s1 = mcp_names(&a1).intersection(&mcp_names(&base)).cloned().collect();
+        // removed in account 3: gone from the base, not brought back by account 1 (read only)...
+        a3["mcpServers"].as_object_mut().unwrap().remove("posthog");
+        sync_mcp(&mut a3, &mut base, &mut s3, false);
+        assert!(base["mcpServers"].get("posthog").is_none());
+        sync_mcp(&mut a1, &mut base, &mut s1, false);
+        assert!(base["mcpServers"].get("posthog").is_none());
+        assert!(a1["mcpServers"].get("posthog").is_some()); // pending until account 1 is opened
+        // ...and removed from account 1 when it is opened
+        sync_mcp(&mut a1, &mut base, &mut s1, true);
+        assert!(a1["mcpServers"].get("posthog").is_none());
+        assert!(!s1.contains("posthog"));
     }
 
     #[test]

@@ -234,7 +234,7 @@ Colors and animations are only used on an interactive terminal, so output piped 
 Each account is a Claude config dir with its own login. When you run `cch 2`:
 
 1. **The conversation is shared.** In the account's directory, `cch` replaces the conversation entries (`projects/`, `history.jsonl`, `file-history/`, `todos/`, `plans/`, ...) and your own settings and extensions (`settings.json`, `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `plugins/`) with links to your Claude config dir. Anything that was already there is kept as `<name>.cch-bak`.
-2. **Your per-folder settings are copied.** Folder trust, approved tools and MCP servers from `.claude.json` are merged into the account. The account's own login data is never touched.
+2. **Your per-folder settings are copied.** Folder trust, approved tools and MCP servers from `.claude.json` are merged into the account. MCP servers go both ways: one added (or removed) while using any account reaches the others the next time cch opens them, so `cch 4 -c` keeps the MCP servers you set up on account 3. The account's own login data is never touched.
 3. **Claude Code runs with the account's directory.** `claude` starts with `CLAUDE_CONFIG_DIR` set to the account dir, so it refreshes the login by itself and coordinates with any other process using the same account.
 
 Nothing is written to your shell environment, and `cch` never stores or transmits your tokens.
