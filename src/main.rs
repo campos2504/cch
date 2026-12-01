@@ -809,7 +809,7 @@ const CRAB: &[&[&str]] = &[
     ],
 ];
 /// The conch the crab stands next to (drawn to its right, two pixel rows higher). It has a face:
-/// eyes on rows 6-7 at columns 3 and 8, a mouth on rows 8-9 at columns 4-8.
+/// eyes on rows 4-7 at columns 2 and 9, a mouth on rows 8-9 at columns 4-8.
 const CONCH: &[&str] = &[
     ".....bbbbb.....",
     "...bbSSSSSbb...",
@@ -840,28 +840,22 @@ enum Face {
     Calm,
 }
 
-fn face_art(f: Face) -> (&'static str, &'static str) {
-    let (eye, mouth) = match f {
-        Face::Worried => ("left", "worried"),
-        Face::Peek => ("left", "o"),
-        Face::Near => ("left", "smile"),
-        Face::Joy => ("happy", "grin"),
-        Face::Blink => ("blink", "smile"),
-        Face::Calm => ("center", "smile"),
-    };
-    let eye = match eye {
-        "left" => "WWEW",
-        "happy" => "bbSS",
-        "blink" => "SSbb",
-        _ => "WWEE",
-    };
-    let mouth = match mouth {
-        "worried" => ".bbb.b...b",
-        "o" => "..b....b..",
-        "grin" => "bbbbb.bbb.",
-        _ => "b...b.bbb.",
-    };
-    (eye, mouth)
+/// Each eye is 3 wide and 4 tall (a lid row on top, then three rows of eye): the lid, its slant and
+/// where the pupil looks carry the feeling. The mouth is 5 wide, two rows.
+type Eye = [&'static str; 4];
+
+fn face_art(f: Face) -> (Eye, Eye, &'static str) {
+    match f {
+        // lids slanted up toward the middle, pupils glued to the crab on the left
+        Face::Worried => (["Sbb", "bWW", "EEW", "EEW"], ["bbS", "WWb", "EEW", "EEW"], ".bbb.b...b"),
+        // eyes wide open, no lid, looking up and to the left
+        Face::Peek => (["SSS", "EEW", "EEW", "WWW"], ["SSS", "EEW", "EEW", "WWW"], "..b....b.."),
+        Face::Near => (["bbb", "WWW", "EEW", "EEW"], ["bbb", "WWW", "EEW", "EEW"], "b...b.bbb."),
+        // happy arches
+        Face::Joy => (["SSS", "SbS", "bSb", "SSS"], ["SSS", "SbS", "bSb", "SSS"], "bbbbb.bbb."),
+        Face::Blink => (["SSS", "SSS", "bbb", "SSS"], ["SSS", "SSS", "bbb", "SSS"], "b...b.bbb."),
+        Face::Calm => (["bbb", "WWW", "WEW", "WEW"], ["bbb", "WWW", "WEW", "WEW"], "b...b.bbb."),
+    }
 }
 
 /// Frame order and how long each one stays: wave twice, blink, rest.
@@ -880,7 +874,8 @@ const CRAB_COLORS: &[Rgb] = &[(86, 156, 214), (106, 190, 110), (170, 120, 220), 
 const CRAB_ORANGE: Rgb = (217, 119, 87);
 
 fn shade((r, g, b): Rgb) -> Rgb {
-    (r * 3 / 4, g * 3 / 4, b * 3 / 4)
+    let d = |c: u8| (c as u16 * 3 / 4) as u8;
+    (d(r), d(g), d(b))
 }
 
 fn crab_px(c: u8, body: Rgb) -> Option<Rgb> {
@@ -924,12 +919,18 @@ fn scene(crab: &[&str], body: Rgb, x: i32, face: Option<Face>) -> Vec<Vec<Option
     }
     if let Some(f) = face {
         let mut art: Vec<Vec<u8>> = CONCH.iter().map(|r| r.bytes().collect()).collect();
-        let (eye, mouth) = face_art(f);
-        for ex in [3, 8] {
-            for (k, c) in eye.bytes().enumerate() {
-                art[6 + k / 2][ex + k % 2] = c;
+        let (left, right) = {
+            let (l, r, _) = face_art(f);
+            (l, r)
+        };
+        for (ex, eye) in [(2, left), (9, right)] {
+            for (dy, row) in eye.iter().enumerate() {
+                for (dx, c) in row.bytes().enumerate() {
+                    art[4 + dy][ex + dx] = c;
+                }
             }
         }
+        let mouth = face_art(f).2;
         for (k, c) in mouth.bytes().enumerate() {
             if c == b'b' {
                 art[8 + k / 5][4 + k % 5] = c;
