@@ -29,6 +29,7 @@ cch - open Claude Code with another account, no re-login, same conversation
   cch opus | cch 3 -os -c
                          pick the model: opus/-os, sonnet/-st, haiku/-hu, fable/-fe
                          (= --model ALIAS: claude picks the latest version)
+  cch auto [-os] [-c]    open on the account with the most room left (5h and 7d)
   cch [options]          open on the default account; options go straight to claude
                          (-c, --resume ID, --model ...)
   cch use 3              set the default account (for this Claude dir)
@@ -38,6 +39,11 @@ cch - open Claude Code with another account, no re-login, same conversation
   cch login 5            redo the login of account 5
   cch remove 5           unregister account 5 (the dir is kept)
   cch name 5 work        set an alias for account 5 (cch name 5 - removes it)
+  cch mcp                MCP servers and which accounts have them
+  cch sync               share settings, plugins and MCP servers with every account now
+  cch doctor [--fix]     check accounts, links, logins and MCP servers (--fix repairs)
+  cch mod install        add the cch mod to Claude Code: shell (account) and usage above
+                         the prompt, /conch (cch mod uninstall removes it)
   cch completion SHELL   print the completion script (fish, bash or zsh)
   cch version            print the version (-v, --version)
   cch upgrade            upgrade to the latest release (-u, --upgrade)
@@ -102,6 +108,11 @@ fn target(accounts: &Accounts, a: &[String]) -> Result<(Option<u32>, Vec<String>
 
 const SUBS: &[(&str, &str)] = &[
     ("usage", "usage of all accounts"),
+    ("auto", "open on the account with the most room"),
+    ("mcp", "MCP servers per account"),
+    ("sync", "sync every account now"),
+    ("doctor", "check (and --fix) the setup"),
+    ("mod", "install the Claude Code mod"),
     ("use", "set the default account"),
     ("unset", "clear the default account"),
     ("add", "register an account"),
@@ -121,8 +132,10 @@ const HOME_ENV: &str = "CCH_HOME_CONFIG";
 /// user's own settings/extensions. Everything else (login, .claude.json, caches) stays per account.
 const SHARED: &[&str] = &[
     "projects", "history.jsonl", "file-history", "todos", "plans", "shell-snapshots", "session-env", "paste-cache",
-    "settings.json", "CLAUDE.md", "agents", "commands", "skills", "plugins",
+    "settings.json", "CLAUDE.md", "agents", "commands", "skills", "plugins", "dev-mods",
 ];
+/// Shared dirs whose contents are merged into the shared dir (not kept aside) when an account has its own.
+const MERGED: &[&str] = &["dev-mods"];
 /// Shared entries created in the Claude dir in use when missing (files listed here, the rest are dirs).
 const SHARED_FILES: &[&str] = &["history.jsonl", "settings.json", "CLAUDE.md"];
 const STALE_MS: i64 = 10 * 60 * 1000; // cache older than this is flagged in completions
@@ -498,6 +511,10 @@ fn free_name(dir: &Path, name: &str) -> PathBuf {
     (2..).map(|i| dir.join(format!("{name}.cch-bak.{i}"))).find(|p| fs::symlink_metadata(p).is_err()).unwrap()
 }
 
+fn same_dir(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
 /// Makes the account dir's shared entries links into `base`. A real file/dir already there is kept
 /// as `<name>.cch-bak`. Each link is swapped in atomically (two cch starting together is fine).
 fn link_shared(acch: &Path, base: &Path) -> io::Result<()> {
@@ -522,6 +539,18 @@ fn link_shared(acch: &Path, base: &Path) -> io::Result<()> {
             Ok(m) if m.file_type().is_symlink() => {
                 if fs::read_link(&link).is_ok_and(|t| t == target) {
                     continue;
+                }
+            }
+            Ok(m) if m.is_dir() && MERGED.contains(name) => {
+                // move each entry the shared dir lacks into it; what is left is kept aside
+                for e in fs::read_dir(&link)?.flatten() {
+                    let to = target.join(e.file_name());
+                    if fs::symlink_metadata(&to).is_err() {
+                        fs::rename(e.path(), to)?;
+                    }
+                }
+                if fs::remove_dir(&link).is_err() {
+                    fs::rename(&link, free_name(acch, name))?;
                 }
             }
             Ok(m) => {
@@ -1000,7 +1029,8 @@ fn color(pct: f64, tty: bool) -> (&'static str, &'static str) {
 }
 
 /// One round of the usage table. Returns false if there are no accounts.
-fn usage_once(accounts: &Accounts, tty: bool) -> bool {
+/// Usage of every account, asked in parallel.
+fn query_all(accounts: &Accounts) -> Vec<(u32, Result<(Window, Window), String>)> {
     let jobs: Vec<_> = accounts
         .iter()
         .map(|(&n, a)| {
@@ -1008,9 +1038,43 @@ fn usage_once(accounts: &Accounts, tty: bool) -> bool {
             (n, thread::spawn(move || query(&d)))
         })
         .collect();
-    let done: Vec<_> = with_spinner(&format!("checking {} account(s)…", accounts.len()), || {
+    with_spinner(&format!("checking {} account(s)…", accounts.len()), || {
         jobs.into_iter().map(|(n, h)| (n, h.join().unwrap_or_else(|_| Err("failed".into())))).collect()
-    });
+    })
+}
+
+/// The account with the most room: the one whose fuller window (5h or 7d) is the emptiest; ties go to
+/// the emptier 5h window. Accounts that failed or are at 100% in either window are skipped.
+fn pick_auto(results: &[(u32, Result<(Window, Window), String>)]) -> Option<(u32, f64, f64)> {
+    results
+        .iter()
+        .filter_map(|(n, r)| r.as_ref().ok().map(|((h5, _), (d7, _))| (*n, *h5, *d7)))
+        .filter(|&(_, h5, d7)| h5 < 100.0 && d7 < 100.0)
+        .min_by(|a, b| a.1.max(a.2).total_cmp(&b.1.max(b.2)).then(a.1.total_cmp(&b.1)))
+}
+
+fn auto(args: &[String]) -> ExitCode {
+    let accounts = load();
+    if accounts.is_empty() {
+        return erro("no accounts registered (cch add 1)");
+    }
+    let rest = match target(&accounts, args) {
+        Ok((Some(_), _)) => return erro("cch auto picks the account itself: cch auto [MODEL] [options]"),
+        Ok((None, rest)) => rest,
+        Err(e) => return erro(&e),
+    };
+    let results = query_all(&accounts);
+    let ok: Vec<_> = results.iter().filter(|(_, r)| r.is_ok()).map(|(n, r)| (*n, r.clone())).collect();
+    cache_update(&ok.iter().map(|(n, r)| (*n, r.clone().unwrap())).collect::<Vec<_>>());
+    let Some((n, h5, d7)) = pick_auto(&results) else {
+        return erro("no account has room left (cch usage)");
+    };
+    eprintln!("cch auto: account {} has the most room (5h {}% · 7d {}%)", label(&accounts, n), h5.round(), d7.round());
+    open(Some(n), &rest)
+}
+
+fn usage_once(accounts: &Accounts, tty: bool) -> bool {
+    let done = query_all(accounts);
     let def = default_account();
     let wname = accounts.values().filter_map(|a| a.name.as_ref()).map(|s| s.len()).max().unwrap_or(0).max(4);
     let fancy = fancy(tty);
@@ -1283,6 +1347,248 @@ fn set_name(acch: &str, name: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `cch sync`: links and settings of every account, as opening each one would do.
+fn sync() -> ExitCode {
+    let accounts = load();
+    if accounts.is_empty() {
+        return erro("no accounts registered (cch add 1)");
+    }
+    let base = claude_dir();
+    let mut failed = false;
+    for &n in accounts.keys() {
+        let dir = account_dir(&accounts, n);
+        let r = link_shared(&dir, &base).and_then(|_| sync_settings(&accounts, n, &base));
+        match r {
+            Ok(()) => println!("account {}: ok", label(&accounts, n)),
+            Err(e) => {
+                failed = true;
+                println!("account {}: {e}", label(&accounts, n));
+            }
+        }
+    }
+    println!("shared with {} (chats already open pick up new MCP servers when restarted)", base.display());
+    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+/// "name" or "name (folder)" for an MCP key of mcp_names.
+fn mcp_label(key: &str) -> String {
+    match key.split_once('\t') {
+        Some((path, name)) => {
+            let h = home();
+            let short = Path::new(path).strip_prefix(&h).map(|p| format!("~/{}", p.display())).unwrap_or_else(|_| path.to_string());
+            format!("{name} ({short})")
+        }
+        None => key.to_string(),
+    }
+}
+
+/// `cch mcp`: every MCP server and which accounts (and the Claude dir in use) have it.
+fn mcp() -> ExitCode {
+    let accounts = load();
+    let base = claude_dir();
+    let tty = fancy(io::stdout().is_terminal());
+    let bnames = read_json(&claude_json(&base)).map(|v| mcp_names(&v)).unwrap_or_default();
+    let cols: Vec<(String, BTreeSet<String>)> = accounts
+        .iter()
+        .map(|(n, a)| (n.to_string(), read_json(&a.dir.join(".claude.json")).map(|v| mcp_names(&v)).unwrap_or_default()))
+        .collect();
+    let all: BTreeSet<&String> = bnames.iter().chain(cols.iter().flat_map(|(_, s)| s)).collect();
+    if all.is_empty() {
+        println!("no MCP servers in {} or in any account", base.display());
+        return ExitCode::SUCCESS;
+    }
+    let labels: Vec<String> = all.iter().map(|k| mcp_label(k)).collect();
+    let w = labels.iter().map(|l| l.chars().count()).max().unwrap_or(4).max(10);
+    let (h, z) = if tty { (DIM, RESET) } else { ("", "") };
+    let head: String = cols.iter().map(|(n, _)| format!(" {n:>3}")).collect();
+    println!("{h}{:<w$}  base{head}{z}", "MCP server");
+    let mut missing = false;
+    for (k, l) in all.iter().zip(&labels) {
+        let mark = |has: bool| match (has, tty) {
+            (true, true) => "\x1b[32m✓\x1b[0m",
+            (true, false) => "x",
+            (false, true) => "\x1b[31m·\x1b[0m",
+            (false, false) => "-",
+        };
+        let row: String = cols.iter().map(|(_, s)| format!("   {}", mark(s.contains(*k)))).collect();
+        missing |= !bnames.contains(*k) || cols.iter().any(|(_, s)| !s.contains(*k));
+        println!("{l:<w$}     {}{row}", mark(bnames.contains(*k)));
+    }
+    println!("{h}base = {}{z}", base.display());
+    if missing {
+        println!("not on every account yet: they get it the next time cch opens them, or now with `cch sync`");
+    }
+    ExitCode::SUCCESS
+}
+
+/// `cch doctor [--fix]`: checks claude, the registry, logins, shared links and MCP servers.
+fn doctor(args: &[String]) -> ExitCode {
+    let fix = args.iter().any(|a| a == "--fix");
+    let tty = fancy(io::stdout().is_terminal());
+    let (ok, warn, bad) = if tty { ("\x1b[32m✓\x1b[0m", "\x1b[33m!\x1b[0m", "\x1b[31m✗\x1b[0m") } else { ("ok  ", "warn", "FAIL") };
+    let mut problems = 0;
+    let mut fixable = 0;
+    match Command::new(claude_bin()).arg("--version").output() {
+        Ok(o) if o.status.success() => println!("{ok} claude {}", String::from_utf8_lossy(&o.stdout).trim()),
+        _ => {
+            problems += 1;
+            println!("{bad} `{}` not found or not working: install Claude Code or set CCH_CLAUDE", claude_bin());
+        }
+    }
+    let accounts = load();
+    let base = claude_dir();
+    println!("{ok} Claude dir in use: {}", base.display());
+    if accounts.is_empty() {
+        println!("{bad} no accounts registered (cch add 1)");
+        return ExitCode::FAILURE;
+    }
+    match default_account() {
+        Some(d) if !accounts.contains_key(&d) => {
+            problems += 1;
+            println!("{bad} default account {d} is not registered (cch use N or cch unset)");
+        }
+        Some(d) => println!("{ok} default account: {}", label(&accounts, d)),
+        None => println!("{warn} no default account here (cch use N); plain `cch` opens claude's own login"),
+    }
+    let bjson = read_json(&claude_json(&base)).unwrap_or_else(|| json!({}));
+    for (&n, a) in &accounts {
+        let l = label(&accounts, n);
+        if !a.dir.is_dir() {
+            problems += 1;
+            println!("{bad} account {l}: dir {} is missing (cch remove {n}, then cch add {n})", a.dir.display());
+            continue;
+        }
+        match login(&a.dir) {
+            None => {
+                problems += 1;
+                println!("{bad} account {l}: no login (cch login {n})");
+                continue;
+            }
+            Some(_) => println!("{ok} account {l}: {}", email(&a.dir)),
+        }
+        if same_dir(&a.dir, &base) {
+            continue;
+        }
+        // shared entries: a real file/dir instead of a link, or a link to another Claude dir
+        let mut unlinked = Vec::new();
+        let mut elsewhere = false;
+        for name in SHARED {
+            let link = a.dir.join(name);
+            match fs::symlink_metadata(&link) {
+                Ok(m) if m.file_type().is_symlink() => elsewhere |= fs::read_link(&link).is_ok_and(|t| t != base.join(name)),
+                Ok(_) => unlinked.push(*name),
+                Err(_) if base.join(name).exists() => unlinked.push(*name),
+                Err(_) => {}
+            }
+        }
+        if !unlinked.is_empty() {
+            problems += 1;
+            fixable += 1;
+            println!("{bad}   not shared yet: {} (opening it with cch or `cch doctor --fix` links them)", unlinked.join(", "));
+        } else if elsewhere {
+            println!("{warn}   linked to another Claude dir; relinked here the next time cch opens it");
+        }
+        // MCP servers: what a sync would change
+        if let Some(mut aj) = read_json(&a.dir.join(".claude.json")) {
+            let mut bj = bjson.clone();
+            let mut seen = load_seen(&a.dir, &base);
+            sync_mcp(&mut aj, &mut bj, &mut seen, true);
+            merge_settings(&bj, &mut aj);
+            let (an, bn) = (mcp_names(&aj), mcp_names(&bj));
+            let now = read_json(&a.dir.join(".claude.json")).map(|v| mcp_names(&v)).unwrap_or_default();
+            let mut diff: Vec<String> = an.symmetric_difference(&now).chain(bn.symmetric_difference(&mcp_names(&bjson))).map(|k| mcp_label(k)).collect();
+            diff.sort();
+            diff.dedup();
+            if !diff.is_empty() {
+                problems += 1;
+                fixable += 1;
+                println!("{bad}   MCP servers out of sync: {} (`cch sync` or `cch doctor --fix`)", diff.join(", "));
+            }
+        }
+    }
+    if fix && fixable > 0 {
+        println!();
+        return sync();
+    }
+    if problems == 0 {
+        println!("\nall good");
+        ExitCode::SUCCESS
+    } else {
+        println!("\n{problems} problem(s){}", if fixable > 0 && !fix { "; `cch doctor --fix` repairs the sync ones" } else { "" });
+        ExitCode::FAILURE
+    }
+}
+
+/* ---------------- the Claude Code mod (mod/ in the repo, built into the binary) ---------------- */
+
+/// The mod's files, as a local marketplace: `<dir>/.claude-plugin/marketplace.json` + `<dir>/cch/...`.
+const MOD_FILES: &[(&str, &str)] = &[
+    (".claude-plugin/marketplace.json", r#"{ "name": "cch", "owner": { "name": "campos2504" }, "plugins": [{ "name": "cch", "source": "./cch" }] }
+"#),
+    ("cch/.claude-plugin/plugin.json", include_str!("../mod/.claude-plugin/plugin.json")),
+    ("cch/hooks/hooks.json", include_str!("../mod/hooks/hooks.json")),
+    ("cch/hooks/register.tsx", include_str!("../mod/hooks/register.tsx")),
+    ("cch/types/index.d.ts", include_str!("../mod/types/index.d.ts")),
+    ("cch/README.md", include_str!("../mod/README.md")),
+];
+
+fn mod_dir() -> PathBuf {
+    xdg("XDG_DATA_HOME", ".local/share").join("cch/marketplace")
+}
+
+/// claude, for the Claude dir in use (its plugins/ and settings.json are shared with every account).
+fn claude_here() -> Command {
+    let mut c = Command::new(claude_bin());
+    c.env("CLAUDE_CONFIG_DIR", claude_dir()).env_remove(HOME_ENV);
+    c
+}
+
+fn quiet(cmd: &mut Command) -> Result<(), String> {
+    match cmd.output() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim().to_string()),
+        Err(e) => Err(format!("could not run `{}`: {e}", claude_bin())),
+    }
+}
+
+/// `cch mod install|uninstall`. Installing again updates the mod to this version of cch.
+fn mod_cmd(sub: Option<&str>) -> ExitCode {
+    let dir = mod_dir();
+    match sub {
+        Some("install" | "update") => {
+            for (rel, text) in MOD_FILES {
+                if let Err(e) = write_atomic(&dir.join(rel), text.as_bytes()) {
+                    return erro(&format!("could not write {}: {e}", dir.join(rel).display()));
+                }
+            }
+            // a marketplace that is a folder is read from the folder itself: rewriting it updates the mod
+            let _ = quiet(claude_here().args(["plugin", "marketplace", "add"]).arg(&dir));
+            let _ = quiet(claude_here().args(["plugin", "marketplace", "update", "cch"]));
+            if let Err(e) = quiet(claude_here().args(["plugin", "install", "cch@cch"])) {
+                return erro(&format!("claude could not install the mod: {e}"));
+            }
+            let (o, d, z) = if fancy(io::stdout().is_terminal()) { (BOLD_ORANGE, DIM, RESET) } else { ("", "", "") };
+            println!("{o}▚▞{z} the crab packed its things for Claude Code {d}(mod {VERSION}, shared by every account){z}");
+            println!("   open a chat with {o}cch{z} and it walks into its shell above the prompt; {o}/conch{z} looks around every shell");
+            println!("   {d}a chat already open: /reload-plugins · run this again after upgrading cch · cch mod uninstall removes it{z}");
+            ExitCode::SUCCESS
+        }
+        Some("uninstall" | "remove") => {
+            let r = quiet(claude_here().args(["plugin", "uninstall", "cch@cch"]));
+            let _ = quiet(claude_here().args(["plugin", "marketplace", "remove", "cch"]));
+            let _ = fs::remove_dir_all(&dir);
+            match r {
+                Ok(()) => {
+                    println!("cch mod removed");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => erro(&format!("claude could not uninstall the mod: {e}")),
+            }
+        }
+        _ => erro("usage: cch mod install|uninstall"),
+    }
+}
+
 fn erro(m: &str) -> ExitCode {
     eprintln!("cch: {m}");
     ExitCode::FAILURE
@@ -1329,7 +1635,9 @@ complete -c cch -n '__fish_use_subcommand' -a '(cch __complete)'
 complete -c cch -n '__fish_seen_subcommand_from use login remove name; and __fish_is_nth_token 2' -a '(cch __complete accounts)'
 complete -c cch -n '__fish_seen_subcommand_from add' -F
 complete -c cch -n '__fish_seen_subcommand_from completion; and __fish_is_nth_token 2' -a 'fish bash zsh'
-complete -c cch -n '__fish_is_nth_token 2; and not __fish_seen_subcommand_from use login remove name add completion' -a 'opus sonnet haiku fable'
+complete -c cch -n '__fish_is_nth_token 2; and not __fish_seen_subcommand_from use login remove name add completion usage sync mcp doctor mod unset version upgrade help' -a 'opus sonnet haiku fable'
+complete -c cch -n '__fish_seen_subcommand_from mod; and __fish_is_nth_token 2' -a 'install uninstall'
+complete -c cch -n '__fish_seen_subcommand_from doctor' -l fix -d 'repair what can be repaired'
 complete -c cch -o os -d 'model: Opus'
 complete -c cch -o st -d 'model: Sonnet'
 complete -c cch -o hu -d 'model: Haiku'
@@ -1359,6 +1667,9 @@ _cch() {
       use|login|remove|name) COMPREPLY=($(compgen -W "$(cch __complete accounts | cut -f1)" -- "$cur"));;
       completion) COMPREPLY=($(compgen -W "fish bash zsh" -- "$cur"));;
       add) compopt -o dirnames 2>/dev/null;;
+      doctor) COMPREPLY=($(compgen -W "--fix" -- "$cur"));;
+      mod) COMPREPLY=($(compgen -W "install uninstall" -- "$cur"));;
+      usage|sync|mcp|unset|version|upgrade|help) ;;
       *) COMPREPLY=($(compgen -W "opus sonnet haiku fable" -- "$cur"));;
     esac
   elif [[ $sub == add ]]; then
@@ -1384,6 +1695,9 @@ _cch() {
       use|login|remove|name) c=("${(@f)$(cch __complete accounts | tr '\t' ':')}"); _describe account c;;
       completion) c=(fish bash zsh); _describe shell c;;
       add) _files -/;;
+      doctor) c=('--fix:repair what can be repaired'); _describe option c;;
+      mod) c=('install:add the mod to Claude Code' 'uninstall:remove the mod'); _describe command c;;
+      usage|sync|mcp|unset|version|upgrade|help) ;;
       *) c=(opus sonnet haiku fable); _describe model c;;
     esac
   elif [[ $words[2] == add ]]; then
@@ -1458,6 +1772,11 @@ fn main() -> ExitCode {
             None => erro("usage: cch use ACCOUNT"),
         },
         "unset" => use_account(None),
+        "auto" => auto(&a[1..]),
+        "sync" => sync(),
+        "mcp" => mcp(),
+        "doctor" => doctor(&a[1..]),
+        "mod" => mod_cmd(arg(1)),
         "add" => add(&a[1..]),
         "login" => arg(1).map_or_else(|| erro("usage: cch login ACCOUNT"), relogin),
         "remove" => arg(1).map_or_else(|| erro("usage: cch remove ACCOUNT"), remove),
@@ -1591,6 +1910,20 @@ mod tests {
     }
 
     #[test]
+    fn dev_mods_merged() {
+        let t = env::temp_dir().join(format!("cch-test-mods-{}", std::process::id()));
+        let (base, acch) = (t.join("base"), t.join("acch"));
+        fs::create_dir_all(base.join("dev-mods/s1/a")).unwrap();
+        fs::create_dir_all(acch.join("dev-mods/s1/b")).unwrap();
+        fs::create_dir_all(acch.join("dev-mods/s2/mod")).unwrap();
+        link_shared(&acch, &base).unwrap();
+        assert_eq!(fs::read_link(acch.join("dev-mods")).unwrap(), base.join("dev-mods"));
+        assert!(base.join("dev-mods/s2/mod").is_dir()); // moved in
+        assert!(acch.join("dev-mods.cch-bak/s1/b").is_dir()); // clash kept aside
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
     fn settings_merge() {
         let base = json!({
             "mcpServers": {"gh": {"command": "gh-mcp"}},
@@ -1611,6 +1944,14 @@ mod tests {
         assert_eq!(w["mcpServers"]["db"]["command"], "db");
         assert_eq!(w["lastCost"], 1);
         assert!(!merge_settings(&base, &mut acch)); // nothing new the second time
+    }
+
+    #[test]
+    fn auto_pick() {
+        let r = |h5: f64, d7: f64| Ok(((h5, None), (d7, None)));
+        let res = vec![(1, r(10.0, 90.0)), (2, r(40.0, 50.0)), (3, Err("x".to_string())), (4, r(100.0, 0.0)), (5, r(30.0, 50.0))];
+        assert_eq!(pick_auto(&res).map(|p| p.0), Some(5)); // 50 = 50, emptier 5h wins
+        assert_eq!(pick_auto(&[(1, r(100.0, 1.0))]), None);
     }
 
     #[test]

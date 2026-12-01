@@ -31,7 +31,7 @@ The conversation is the shell and stays put. The account is the crab that moves 
 - **Shared history.** Every account sees the same conversations, so `-c`, `--resume` and `/resume` work across accounts.
 - **No login interruptions.** Each chat refreshes its own login, safely alongside other chats on the same account.
 - **Usage overview.** `cch` shows the 5-hour and 7-day usage, reset times and login status of all accounts. Reading usage costs no tokens.
-- **Your setup follows you.** Settings, `CLAUDE.md`, skills, agents, commands, plugins, folder trust and MCP servers are the same on every account.
+- **Your setup follows you.** Settings, `CLAUDE.md`, skills, agents, commands, plugins, mods in development, folder trust and MCP servers are the same on every account.
 - **Aliases and a default account.** Refer to accounts by number or by name (`cch work`), and set a default with `cch use`.
 - **Shell completions** for fish, bash and zsh, including account names and current usage.
 - **Small, dependency-free binary**, written in Rust.
@@ -185,6 +185,7 @@ cch work -hu -m "hi" # account "work", Haiku, sending a message
 | `cch 2 -m "text"` | Open the chat and send a first message (`-m`, `--message`) |
 | `cch 2 opus` / `cch 2 -os` | Open account 2 on the latest Opus (also `sonnet`/`-st`, `haiku`/`-hu`, `fable`/`-fe`) |
 | `cch -c` | Same as above, on the default account |
+| `cch auto [MODEL] [options]` | Open on the account with the most room left: the one whose fuller window (5h or 7d) is the emptiest. `cch auto -os -c` continues the conversation on Opus |
 
 ### Managing accounts
 
@@ -203,6 +204,10 @@ cch work -hu -m "hi" # account "work", Haiku, sending a message
 | --- | --- |
 | `cch`, `cch usage` | Usage of all accounts (`--usage`). The default account is marked `*` |
 | `cch usage --watch` | Refresh the usage table every 60 seconds (`-w`) |
+| `cch mcp` | MCP servers and which accounts (and the Claude dir in use) have them |
+| `cch sync` | Share settings, plugins and MCP servers with every account now, instead of when each one is opened |
+| `cch doctor` | Check `claude`, the default account, logins, shared links and MCP servers; `--fix` repairs what syncing can |
+| `cch mod install` | Add the cch mod to Claude Code: the shell (account) and its 5h/7d usage above the prompt, a warning when it gets tight, and `/conch`. Run it again after upgrading cch; `cch mod uninstall` removes it |
 | `cch completion SHELL` | Print the completion script for `fish`, `bash` or `zsh` |
 | `cch version` | Print the version (`-v`, `--version`) |
 | `cch upgrade` | Upgrade to the latest release (`-u`, `--upgrade`) |
@@ -233,7 +238,7 @@ Colors and animations are only used on an interactive terminal, so output piped 
 
 Each account is a Claude config dir with its own login. When you run `cch 2`:
 
-1. **The conversation is shared.** In the account's directory, `cch` replaces the conversation entries (`projects/`, `history.jsonl`, `file-history/`, `todos/`, `plans/`, ...) and your own settings and extensions (`settings.json`, `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `plugins/`) with links to your Claude config dir. Anything that was already there is kept as `<name>.cch-bak`.
+1. **The conversation is shared.** In the account's directory, `cch` replaces the conversation entries (`projects/`, `history.jsonl`, `file-history/`, `todos/`, `plans/`, ...) and your own settings and extensions (`settings.json`, `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `plugins/`, `dev-mods/`) with links to your Claude config dir. Anything that was already there is kept as `<name>.cch-bak`.
 2. **Your per-folder settings are copied.** Folder trust, approved tools and MCP servers from `.claude.json` are merged into the account. MCP servers go both ways: one added (or removed) while using any account reaches the others the next time cch opens them, so `cch 4 -c` keeps the MCP servers you set up on account 3. The account's own login data is never touched.
 3. **Claude Code runs with the account's directory.** `claude` starts with `CLAUDE_CONFIG_DIR` set to the account dir, so it refreshes the login by itself and coordinates with any other process using the same account.
 

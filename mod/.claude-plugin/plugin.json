@@ -1,0 +1,10 @@
+{
+  "name": "cch",
+  "version": "0.1.0",
+  "description": "The hermit crab of cch in Claude Code: which shell (account) this chat lives in, how full it is, and /conch to look around",
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "campos2504"
+  }
+}
