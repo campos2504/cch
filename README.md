@@ -39,7 +39,7 @@ The conversation is the shell and stays put. The account is the crab that moves 
 ## Requirements
 
 - [Claude Code](https://claude.com/claude-code) installed, with `claude` on your `PATH`.
-- Two or more Claude accounts with a Claude Code subscription.
+- Linux (x86_64 or arm64) or macOS (Intel or Apple Silicon). See [Platform support](#platform-support).
 - Linux (x86_64 or arm64). See [Platform support](#platform-support) for macOS and Windows.
 
 ## Installation
@@ -262,7 +262,7 @@ Usage is read through the Claude Code control protocol (`get_usage`), which cost
 | Platform | Status |
 | --- | --- |
 | Linux (x86_64, arm64) | Supported |
-| macOS (Intel, Apple Silicon) | Binaries are published but untested. Claude Code stores logins in the macOS Keychain, which `cch` does not read yet |
+| macOS (Intel, Apple Silicon) | Supported. Claude Code keeps logins in the macOS Keychain and `cch` reads them from there |
 | Windows | Not supported |
 
 ## Limitations
