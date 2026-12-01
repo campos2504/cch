@@ -790,21 +790,61 @@ const CRAB: &[&[&str]] = &[
         "..o.o..o.o..",
     ],
 ];
-/// The conch the crab stands next to (drawn to its right, two pixel rows higher).
+/// The conch the crab stands next to (drawn to its right, two pixel rows higher). It has a face:
+/// eyes on rows 6-7 at columns 3 and 8, a mouth on rows 8-9 at columns 4-8.
 const CONCH: &[&str] = &[
-    "....bbbbbb.....",
-    "..bbSSSSSSbb...",
-    ".bSSSsbbbsSSb..",
-    "bSSsbSSSSbsSSb.",
-    "bSsbSSbbSSbsSb.",
-    "bSsbSbSSbSbsSb.",
-    "bSsbSbbSSbsSSb.",
-    "bSSsbSSSbsSSb..",
-    "bSSSsbbbsSSb...",
-    "bbSSSSSSSb.....",
-    ".bbbbbbbb......",
+    ".....bbbbb.....",
+    "...bbSSSSSbb...",
+    "..bSSsbbbsSSb..",
+    ".bSSsbSSSbsSSb.",
+    ".bSSsbSbbsSSSb.",
+    "bSSSSsbbsSSSSSb",
+    "bSSSSSSSSSSSSb.",
+    "bSSSSSSSSSSSSb.",
+    "bSSSSSSSSSSSb..",
+    ".bSSSSSSSSSb...",
+    "..bbbbbbbbb....",
     "...............",
 ];
+
+/// The conch's expressions: each eye 2x2 (top row, bottom row) and the mouth 5 wide (top row, bottom row).
+#[derive(Clone, Copy)]
+enum Face {
+    /// its crab is leaving: worried, eyes on it
+    Worried,
+    /// a crab is coming
+    Peek,
+    /// the crab is close
+    Near,
+    /// the crab moved in
+    Joy,
+    Blink,
+    Calm,
+}
+
+fn face_art(f: Face) -> (&'static str, &'static str) {
+    let (eye, mouth) = match f {
+        Face::Worried => ("left", "worried"),
+        Face::Peek => ("left", "o"),
+        Face::Near => ("left", "smile"),
+        Face::Joy => ("happy", "grin"),
+        Face::Blink => ("blink", "smile"),
+        Face::Calm => ("center", "smile"),
+    };
+    let eye = match eye {
+        "left" => "WWEW",
+        "happy" => "bbSS",
+        "blink" => "SSbb",
+        _ => "WWEE",
+    };
+    let mouth = match mouth {
+        "worried" => ".bbb.b...b",
+        "o" => "..b....b..",
+        "grin" => "bbbbb.bbb.",
+        _ => "b...b.bbb.",
+    };
+    (eye, mouth)
+}
 
 /// Frame order and how long each one stays: wave twice, blink, rest.
 const DANCE: &[(usize, u64)] = &[(0, 110), (1, 110), (0, 110), (1, 110), (0, 160), (2, 120), (0, 0)];
@@ -840,15 +880,18 @@ fn conch_px(c: u8) -> Option<Rgb> {
         b'S' => Some((242, 224, 192)),
         b's' => Some((214, 180, 136)),
         b'b' => Some((120, 78, 52)),
+        b'E' => Some((28, 28, 32)),
+        b'W' => Some((250, 250, 250)),
         _ => None,
     }
 }
 
 const CONCH_X: i32 = 17;
 
-/// One picture: a crab frame at column `x` and, optionally, the conch in front of it (a crab
-/// "inside" the conch is hidden behind it).
-fn scene(crab: &[&str], body: Rgb, x: i32, conch: bool) -> Vec<Vec<Option<Rgb>>> {
+/// One picture: a crab frame at column `x` and, optionally, the conch with that face in front of it
+/// (a crab "inside" the conch is hidden behind it).
+fn scene(crab: &[&str], body: Rgb, x: i32, face: Option<Face>) -> Vec<Vec<Option<Rgb>>> {
+    let conch = face.is_some();
     let (w, h) = if conch { (CONCH_X as usize + CONCH[0].len(), CONCH.len()) } else { (crab[0].len(), crab.len()) };
     let mut px = vec![vec![None; w]; h];
     let top = h - crab.len();
@@ -861,9 +904,21 @@ fn scene(crab: &[&str], body: Rgb, x: i32, conch: bool) -> Vec<Vec<Option<Rgb>>>
                 }
         }
     }
-    if conch {
-        for (y, row) in CONCH.iter().enumerate() {
-            for (i, c) in row.bytes().enumerate() {
+    if let Some(f) = face {
+        let mut art: Vec<Vec<u8>> = CONCH.iter().map(|r| r.bytes().collect()).collect();
+        let (eye, mouth) = face_art(f);
+        for ex in [3, 8] {
+            for (k, c) in eye.bytes().enumerate() {
+                art[6 + k / 2][ex + k % 2] = c;
+            }
+        }
+        for (k, c) in mouth.bytes().enumerate() {
+            if c == b'b' {
+                art[8 + k / 5][4 + k % 5] = c;
+            }
+        }
+        for (y, row) in art.iter().enumerate() {
+            for (i, &c) in row.iter().enumerate() {
                 if let Some(p) = conch_px(c) {
                     px[y][CONCH_X as usize + i] = Some(p);
                 }
@@ -926,19 +981,26 @@ fn banner() {
     let mut shots: Vec<(Vec<Vec<Option<Rgb>>>, u64)> = Vec::new();
     if w >= 34 {
         let rest = 9; // peeking out of the conch
-        shots.push((scene(CRAB[0], CRAB_ORANGE, rest, true), 350));
+        use Face::*;
+        shots.push((scene(CRAB[0], CRAB_ORANGE, rest, Some(Calm)), 300));
+        // the conch worries as its crab walks away, peeks at the new one coming, and is glad when it moves in
         for k in 1..=11i32 {
-            shots.push((scene(CRAB[(k % 2) as usize], CRAB_ORANGE, rest - 2 * k, true), 45));
+            shots.push((scene(CRAB[(k % 2) as usize], CRAB_ORANGE, rest - 2 * k, Some(Worried)), 45));
         }
+        shots.push((scene(CRAB[0], CRAB_ORANGE, -40, Some(Worried)), 250));
         for k in 0..=11i32 {
-            shots.push((scene(CRAB[(k % 2) as usize], newcomer, -13 + 2 * k, true), 45));
+            let f = if k < 6 { Peek } else { Near };
+            shots.push((scene(CRAB[(k % 2) as usize], newcomer, -13 + 2 * k, Some(f)), 45));
         }
         for &(f, ms) in DANCE.iter().skip(4) {
-            shots.push((scene(CRAB[f], newcomer, rest, true), ms));
+            shots.push((scene(CRAB[f], newcomer, rest, Some(Joy)), ms));
         }
+        shots.push((scene(CRAB[0], newcomer, rest, Some(Joy)), 250));
+        shots.push((scene(CRAB[2], newcomer, rest, Some(Blink)), 120));
+        shots.push((scene(CRAB[0], newcomer, rest, Some(Calm)), 0));
     } else if w >= 16 {
         for &(f, ms) in DANCE {
-            shots.push((scene(CRAB[f], newcomer, 0, false), ms));
+            shots.push((scene(CRAB[f], newcomer, 0, None), ms));
         }
     }
     if !shots.is_empty() {

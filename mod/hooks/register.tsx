@@ -5,7 +5,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
-import type { CchFrame, CchRoomy, CchShell, CchWindow } from '../types'
+import type { CchFace, CchFrame, CchRoomy, CchShell, CchWindow } from '../types'
 
 const shell = atom({ plugin: 'cch', key: 'shell' } as const, null)
 const fiveHour = atom({ plugin: 'cch', key: 'fiveHour' } as const, null)
@@ -24,7 +24,24 @@ const POSES = [
   ['............', 'O.O.........', 'OoO.W..W....', '.O..E..E....', '.O..o..o..O.', '.OOOOOOOOOO.', '..OOOOOOOO..', '..OoOOOOoO..', '...OOOOOO...', '.o.o..o.o...'],
   ['O.O.........', 'OoO.........', '.O..........', '.O..E..E....', '.O..o..o..O.', '.OOOOOOOOOO.', '..OOOOOOOO..', '..OoOOOOoO..', '...OOOOOO...', '..o.o..o.o..'],
 ]
-const CONCH = ['....bbbbbb.....', '..bbSSSSSSbb...', '.bSSSsbbbsSSb..', 'bSSsbSSSSbsSSb.', 'bSsbSSbbSSbsSb.', 'bSsbSbSSbSbsSb.', 'bSsbSbbSSbsSSb.', 'bSSsbSSSbsSSb..', 'bSSSsbbbsSSb...', 'bbSSSSSSSb.....', '.bbbbbbbb......', '...............']
+// the conch has a face: eyes on rows 6-7 at columns 3 and 8, a mouth on rows 8-9 at columns 4-8
+const CONCH = ['.....bbbbb.....', '...bbSSSSSbb...', '..bSSsbbbsSSb..', '.bSSsbSSSbsSSb.', '.bSSsbSbbsSSSb.', 'bSSSSsbbsSSSSSb', 'bSSSSSSSSSSSSb.', 'bSSSSSSSSSSSSb.', 'bSSSSSSSSSSSb..', '.bSSSSSSSSSb...', '..bbbbbbbbb....', '...............']
+/** Each eye, 2x2: the top row then the bottom row. */
+const EYES: Record<string, string> = { left: 'WWEW', right: 'WWWE', center: 'WWEE', blink: 'SSbb', happy: 'bbSS', dizzy: 'EWWE' }
+/** The mouth, 5 wide: the top row then the bottom row. */
+const MOUTHS: Record<string, string> = { smile: 'b...b.bbb.', flat: '......bbb.', worried: '.bbb.b...b', o: '..b....b..', grin: 'bbbbb.bbb.' }
+/** How the conch looks: eyes and mouth. */
+const FACES: Record<CchFace, [string, string]> = {
+  miss: ['left', 'worried'],
+  peek: ['left', 'o'],
+  near: ['left', 'smile'],
+  joy: ['happy', 'grin'],
+  blink: ['blink', 'smile'],
+  roomy: ['center', 'smile'],
+  snug: ['center', 'flat'],
+  tight: ['right', 'worried'],
+  full: ['dizzy', 'o'],
+}
 const CONCH_X = 17
 const REST = 9
 /** Crab colors, as the CLI picks one for the crab moving in. */
@@ -38,7 +55,7 @@ function shadeOf(hex: string): string {
 
 type Px = string | null
 
-function scene(pose: number, x: number, color: string): Px[][] {
+function scene(pose: number, x: number, color: string, face: CchFace = 'roomy'): Px[][] {
   const w = CONCH_X + CONCH[0]!.length
   const px: Px[][] = CONCH.map(() => new Array<Px>(w).fill(null))
   const crab = POSES[pose] ?? POSES[0]!
@@ -52,9 +69,16 @@ function scene(pose: number, x: number, color: string): Px[][] {
     }),
   )
   const shellPal: Record<string, string> = { S: '#F2E0C0', s: '#D6B488', b: '#784E34' }
-  CONCH.forEach((row, y) =>
-    [...row].forEach((c, i) => {
-      const p = shellPal[c]
+  const art = CONCH.map(r => [...r])
+  const [eyes, mouth] = FACES[face]
+  const eye = EYES[eyes]!
+  for (const ex of [3, 8]) for (let k = 0; k < 4; k++) art[6 + (k >> 1)]![ex + (k & 1)] = eye[k]!
+  const m = MOUTHS[mouth]!
+  for (let k = 0; k < 10; k++) if (m[k] === 'b') art[8 + Math.floor(k / 5)]![4 + (k % 5)] = 'b'
+  const pal2: Record<string, string> = { ...shellPal, E: '#1C1C20', W: '#FAFAFA' }
+  art.forEach((row, y) =>
+    row.forEach((c, i) => {
+      const p = pal2[c]
       if (p) px[y]![CONCH_X + i] = p
     }),
   )
@@ -111,12 +135,16 @@ function bar(pct: number): string {
 const colorOf = (pct: number) => (pct >= 85 ? 'error' : pct >= 60 ? 'warning' : 'success')
 
 /** How the shell feels, by its fuller window. */
-function mood(pct: number): string {
-  if (pct >= 100) return 'full shell, time to move'
-  if (pct >= 85) return 'tight shell'
-  if (pct >= 60) return 'snug shell'
-  return 'roomy shell'
+function feel(pct: number): CchFace {
+  return pct >= 100 ? 'full' : pct >= 85 ? 'tight' : pct >= 60 ? 'snug' : 'roomy'
 }
+const MOODS: Record<string, [string, string]> = {
+  roomy: ['◕‿◕', 'cozy and roomy'],
+  snug: ['•_•', 'a snug fit'],
+  tight: ['°o°', 'tight squeeze!'],
+  full: ['×_×', 'full, time to move!'],
+}
+const mood = (pct: number) => MOODS[feel(pct)]!
 
 const label = (s: { n: number; name: string | null }) => (s.name ? `${s.n} ${s.name}` : String(s.n))
 
@@ -214,11 +242,11 @@ async function measure($: EngineInterface, limits: SessionRateLimit[]) {
   const go = r ? ` Shell ${label(r)} has room: quit and run \`cch ${r.n} -c\` to keep going there.` : ' `cch auto -c` finds the roomiest one.'
   // say it once per crossing, not at every point
   if (lastFive >= 0 && lastFive < 100 && h5.percent >= 100) {
-    $.ui.toast(`${CRAB} shell ${label(s)} is full for ${until(h5.resetsAt, now) || 'a while'}.${go}`)
+    $.ui.toast(`${CRAB} shell ${label(s)} is full ×_× for ${until(h5.resetsAt, now) || 'a while'}.${go}`)
   } else if (lastFive >= 0 && lastFive < 90 && h5.percent >= 90) {
-    $.ui.toast(`${CRAB} shell ${label(s)} is getting tight (5h ${Math.round(h5.percent)}%).${go}`)
+    $.ui.toast(`${CRAB} shell ${label(s)} is getting tight °o° (5h ${Math.round(h5.percent)}%).${go}`)
   } else if (lastFive >= 85 && h5.percent < 20) {
-    $.ui.toast(`${CRAB} shell ${label(s)} is roomy again (5h ${Math.round(h5.percent)}%). Make yourself at home.`)
+    $.ui.toast(`${CRAB} shell ${label(s)} is roomy again ◕‿◕ (5h ${Math.round(h5.percent)}%). Make yourself at home!`)
   }
   lastFive = h5.percent
 }
@@ -226,13 +254,19 @@ async function measure($: EngineInterface, limits: SessionRateLimit[]) {
 /** The crab walks in from the left and settles in front of its conch, then the band shrinks to one row. */
 async function walkIn($: EngineInterface) {
   const steps: CchFrame[] = []
-  for (let k = 0; k <= 11; k++) steps.push({ x: -13 + 2 * k, pose: k % 2 })
-  steps.push({ x: REST, pose: 0 }, { x: REST, pose: 2 }, { x: REST, pose: 0 })
+  // the conch misses its crab, peeks at the one coming, grins when it moves in, then blinks
+  for (let k = 0; k < 4; k++) steps.push({ x: -13, pose: 0, face: 'miss' })
+  for (let k = 0; k <= 11; k++) steps.push({ x: -13 + 2 * k, pose: k % 2, face: k < 6 ? 'peek' : 'near' })
+  steps.push({ x: REST, pose: 0, face: 'joy' }, { x: REST, pose: 2, face: 'joy' }, { x: REST, pose: 0, face: 'joy' })
   for (const f of steps) {
     await update($, frame, () => f)
     await $.clock.sleep(f.pose === 2 ? 140 : 70)
   }
-  await $.clock.sleep(1800)
+  await $.clock.sleep(900)
+  await update($, frame, () => ({ x: REST, pose: 2, face: 'blink' }))
+  await $.clock.sleep(160)
+  await update($, frame, () => ({ x: REST, pose: 0, face: 'roomy' }))
+  await $.clock.sleep(900)
   await update($, frame, () => null)
 }
 
@@ -305,7 +339,8 @@ export const register: Register = on => {
   on('ui.render', { component: 'CommandOutput', props: { command: 'conch' } }, async ($, e, next) => {
     if (e.props.isErrored) return next(e)
     const { Box, Text, Markdown } = $.ui.resolve(e)
-    const pic = rows(scene(0, REST, await read($, body)))
+    const worst = Math.max((await read($, fiveHour))?.percent ?? 0, (await read($, sevenDay))?.percent ?? 0)
+    const pic = rows(scene(0, REST, await read($, body), feel(worst)))
     return (
       <Box flexDirection="column">
         <Box flexDirection="row">
@@ -343,7 +378,7 @@ export const register: Register = on => {
 
     // the walk-in: the crab and its conch, with a hello beside them
     if (f && e.props.maxRows >= 6 && (e.props.bodyColumns ?? 80) >= 60) {
-      const pic = rows(scene(f.pose, f.x, color))
+      const pic = rows(scene(f.pose, f.x, color, f.face))
       const settled = f.x === REST
       return (
         <Box flexDirection="row">
@@ -365,6 +400,7 @@ export const register: Register = on => {
               <Text color={ORANGE} bold>ch</Text>
             </Text>
             <Text dimColor>{settled ? `moved into shell ${label(s)} · ${s.email}` : 'a crab is looking for a shell…'}</Text>
+            {settled ? <Text color={ORANGE}>home sweet shell!</Text> : null}
           </Box>
         </Box>
       )
@@ -398,7 +434,8 @@ export const register: Register = on => {
         <Text>
           <Text color={color} bold>{CRAB}</Text>
           <Text bold> shell {label(s)}</Text>
-          {narrow ? null : <Text dimColor> · {h5 ? mood(fuller) : s.email}</Text>}
+          {h5 ? <Text color={colorOf(fuller)}> {mood(fuller)[0]}</Text> : null}
+          {narrow ? null : <Text dimColor> · {h5 ? mood(fuller)[1] : s.email}</Text>}
           {win('5h', h5)}
           {win('7d', d7)}
           {hint}

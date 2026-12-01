@@ -6,7 +6,7 @@ lives in and how full it is.
 
 - **The crab moves in:** when a chat opens, the pixel crab of the cch CLI walks up to its conch above
   the prompt and says which shell (account) it moved into.
-- **Band above the prompt:** `▚▞ shell 3 work · roomy shell │ 5h ▰▰▱▱▱ 41% ↻2h10 │ 7d ▱▱▱▱▱ 18%`, green,
+- **Band above the prompt:** `▚▞ shell 3 work ◕‿◕ · cozy and roomy │ 5h ▰▰▱▱▱ 41% ↻2h10 │ 7d ▱▱▱▱▱ 18%`, green,
   yellow or red as the shell fills up (roomy, snug, tight, full).
 - **Helpful when it gets tight:** past 85% the band names another shell with room, from cch's usage
   cache (`shell 2 work has room: cch 2 -c`); toasts at 90%, when the shell is full, and when it is roomy again.

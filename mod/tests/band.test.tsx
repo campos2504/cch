@@ -42,7 +42,7 @@ test('then the band shows the shell and points to a roomier one', async ($, on) 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface, props } as any)
     expect(await ui.find({ type: 'Text', text: /shell 2 work has room: cch 2 -c/ })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: /tight shell/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /tight squeeze/ })).toBeTruthy()
     await ui.unmount()
   }
 })
