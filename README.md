@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/cch.png" width="336" alt="cch mascot: a pixel-art hermit crab next to its spiral conch">
+  <img src="assets/cch.png" width="336" alt="cch mascot: a pixel-art hermit crab next to its spiral conch, which has big eyes and a smile">
 </p>
 
 <h1 align="center">cch</h1>
@@ -207,6 +207,7 @@ cch work -hu -m "hi" # account "work", Haiku, sending a message
 | `cch mcp` | MCP servers and which accounts (and the Claude dir in use) have them |
 | `cch sync` | Share settings, plugins and MCP servers with every account now, instead of when each one is opened |
 | `cch doctor` | Check `claude`, the default account, logins, shared links and MCP servers; `--fix` repairs what syncing can |
+| `cch roll` | Watch the conch roll across the terminal. Just for fun; plain `cch` also plays the conch worrying as its crab leaves and smiling when a new one moves in |
 | `cch mod install` | Add the cch mod to Claude Code: the shell (account) and its 5h/7d usage above the prompt, a warning when it gets tight, and `/conch`. Run it again after upgrading cch; `cch mod uninstall` removes it |
 | `cch completion SHELL` | Print the completion script for `fish`, `bash` or `zsh` |
 | `cch version` | Print the version (`-v`, `--version`) |

@@ -42,6 +42,7 @@ cch - open Claude Code with another account, no re-login, same conversation
   cch mcp                MCP servers and which accounts have them
   cch sync               share settings, plugins and MCP servers with every account now
   cch doctor [--fix]     check accounts, links, logins and MCP servers (--fix repairs)
+  cch roll               the conch rolls across the terminal
   cch mod install        add the cch mod to Claude Code: shell (account) and usage above
                          the prompt, /conch (cch mod uninstall removes it)
   cch completion SHELL   print the completion script (fish, bash or zsh)
@@ -112,6 +113,7 @@ const SUBS: &[(&str, &str)] = &[
     ("mcp", "MCP servers per account"),
     ("sync", "sync every account now"),
     ("doctor", "check (and --fix) the setup"),
+    ("roll", "watch the conch roll"),
     ("mod", "install the Claude Code mod"),
     ("use", "set the default account"),
     ("unset", "clear the default account"),
@@ -840,21 +842,21 @@ enum Face {
     Calm,
 }
 
-/// Each eye is 3 wide and 4 tall (a lid row on top, then three rows of eye): the lid, its slant and
-/// where the pupil looks carry the feeling. The mouth is 5 wide, two rows.
+/// Each eye is 3 wide and 4 tall (a blank row on top, then three rows of eye, no brows): where the
+/// pupil looks, the arches and the mouth carry the feeling. The mouth is 5 wide, two rows.
 type Eye = [&'static str; 4];
 
 fn face_art(f: Face) -> (Eye, Eye, &'static str) {
     match f {
-        // lids slanted up toward the middle, pupils glued to the crab on the left
-        Face::Worried => (["Sbb", "bWW", "EEW", "EEW"], ["bbS", "WWb", "EEW", "EEW"], ".bbb.b...b"),
-        // eyes wide open, no lid, looking up and to the left
+        // big pupils glued to the crab on the left, mouth turned down
+        Face::Worried => (["SSS", "WWW", "EEW", "EEW"], ["SSS", "WWW", "EEW", "EEW"], ".bbb.b...b"),
+        // eyes wide open, looking up and to the left
         Face::Peek => (["SSS", "EEW", "EEW", "WWW"], ["SSS", "EEW", "EEW", "WWW"], "..b....b.."),
-        Face::Near => (["bbb", "WWW", "EEW", "EEW"], ["bbb", "WWW", "EEW", "EEW"], "b...b.bbb."),
+        Face::Near => (["SSS", "WWW", "EEW", "EEW"], ["SSS", "WWW", "EEW", "EEW"], "b...b.bbb."),
         // happy arches
         Face::Joy => (["SSS", "SbS", "bSb", "SSS"], ["SSS", "SbS", "bSb", "SSS"], "bbbbb.bbb."),
         Face::Blink => (["SSS", "SSS", "bbb", "SSS"], ["SSS", "SSS", "bbb", "SSS"], "b...b.bbb."),
-        Face::Calm => (["bbb", "WWW", "WEW", "WEW"], ["bbb", "WWW", "WEW", "WEW"], "b...b.bbb."),
+        Face::Calm => (["SSS", "WWW", "WEW", "WEW"], ["SSS", "WWW", "WEW", "WEW"], "b...b.bbb."),
     }
 }
 
@@ -1042,6 +1044,69 @@ fn banner() {
     // the name spelled out: c(on)ch
     println!("  {BOLD_ORANGE}c{RESET}{DIM}on{RESET}{BOLD_ORANGE}ch{RESET}  {DIM}{VERSION}{RESET}");
     println!("  same shell, \x1b[38;2;{r};{g};{b}manother crab{RESET}");
+}
+
+/// The conch as a square sprite (so it can turn in place), with the given face.
+fn conch_square(face: Face) -> Vec<Vec<Option<Rgb>>> {
+    let n = CONCH[0].len();
+    let full = scene(&[], CRAB_ORANGE, 0, Some(face));
+    let mut sq = vec![vec![None; n]; n];
+    let y0 = (n - full.len()) / 2;
+    for (y, row) in full.iter().enumerate() {
+        for x in 0..n {
+            sq[y0 + y][x] = row[CONCH_X as usize + x];
+        }
+    }
+    sq
+}
+
+fn rotate_cw(px: &[Vec<Option<Rgb>>]) -> Vec<Vec<Option<Rgb>>> {
+    let n = px.len();
+    (0..n).map(|y| (0..n).map(|x| px[n - 1 - x][y]).collect()).collect()
+}
+
+/// `cch roll`: the conch rolls across the terminal, a quarter turn every few steps, and stops upright and glad.
+fn roll() -> ExitCode {
+    let out = io::stdout();
+    if !fancy(out.is_terminal()) {
+        println!("the conch rolls away");
+        return ExitCode::SUCCESS;
+    }
+    let n = CONCH[0].len();
+    let span = term_width().saturating_sub(n + 4).clamp(8, 60);
+    let turns: Vec<_> = {
+        let mut v = vec![conch_square(Face::Calm)];
+        for _ in 0..3 {
+            v.push(rotate_cw(v.last().unwrap()));
+        }
+        v
+    };
+    let glad = conch_square(Face::Joy);
+    let mut o = out.lock();
+    let _ = write!(o, "\x1b[?25l");
+    let rows = n.div_ceil(2);
+    let mut first = true;
+    // a quarter turn every 12 pixels: about what a wheel this size covers
+    for x in (0..=span).step_by(2) {
+        let sprite = if x == span { &glad } else { &turns[(x / 12) % 4] };
+        let mut px = vec![vec![None; n + span]; n];
+        for (y, row) in sprite.iter().enumerate() {
+            for (i, c) in row.iter().enumerate() {
+                px[y][x + i] = *c;
+            }
+        }
+        if !first {
+            let _ = write!(o, "\x1b[{rows}A");
+        }
+        first = false;
+        for l in render(&px) {
+            let _ = writeln!(o, "{l}\x1b[K");
+        }
+        let _ = o.flush();
+        thread::sleep(Duration::from_millis(if x == span { 0 } else { 45 }));
+    }
+    let _ = write!(o, "\x1b[?25h");
+    ExitCode::SUCCESS
 }
 
 /// The help with commands in orange and descriptions dimmed.
@@ -1716,7 +1781,7 @@ complete -c cch -n '__fish_use_subcommand' -a '(cch __complete)'
 complete -c cch -n '__fish_seen_subcommand_from use login remove name; and __fish_is_nth_token 2' -a '(cch __complete accounts)'
 complete -c cch -n '__fish_seen_subcommand_from add' -F
 complete -c cch -n '__fish_seen_subcommand_from completion; and __fish_is_nth_token 2' -a 'fish bash zsh'
-complete -c cch -n '__fish_is_nth_token 2; and not __fish_seen_subcommand_from use login remove name add completion usage sync mcp doctor mod unset version upgrade help' -a 'opus sonnet haiku fable'
+complete -c cch -n '__fish_is_nth_token 2; and not __fish_seen_subcommand_from use login remove name add completion usage sync mcp doctor roll mod unset version upgrade help' -a 'opus sonnet haiku fable'
 complete -c cch -n '__fish_seen_subcommand_from mod; and __fish_is_nth_token 2' -a 'install uninstall'
 complete -c cch -n '__fish_seen_subcommand_from doctor' -l fix -d 'repair what can be repaired'
 complete -c cch -o os -d 'model: Opus'
@@ -1857,6 +1922,7 @@ fn main() -> ExitCode {
         "sync" => sync(),
         "mcp" => mcp(),
         "doctor" => doctor(&a[1..]),
+        "roll" => roll(),
         "mod" => mod_cmd(arg(1)),
         "add" => add(&a[1..]),
         "login" => arg(1).map_or_else(|| erro("usage: cch login ACCOUNT"), relogin),
