@@ -588,8 +588,26 @@ struct Login {
     expires: i64,
 }
 
+/// On macOS claude keeps the login in the Keychain, under "Claude Code-credentials-<first 8 hex of
+/// sha256(config dir)>", instead of in `.credentials.json`.
+#[cfg(target_os = "macos")]
+fn keychain_login(dir: &Path) -> Option<Value> {
+    let mut p = Command::new("shasum").args(["-a", "256"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
+    p.stdin.take()?.write_all(dir.as_os_str().as_encoded_bytes()).ok()?;
+    let out = p.wait_with_output().ok()?;
+    let hash = String::from_utf8(out.stdout).ok()?;
+    let service = format!("Claude Code-credentials-{}", hash.get(..8)?);
+    let out = Command::new("security").args(["find-generic-password", "-s", &service, "-w"]).stderr(Stdio::null()).output().ok()?;
+    out.status.success().then(|| serde_json::from_slice(&out.stdout).ok()).flatten()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain_login(_: &Path) -> Option<Value> {
+    None
+}
+
 fn login(dir: &Path) -> Option<Login> {
-    let v = read_json(&dir.join(".credentials.json"))?;
+    let v = read_json(&dir.join(".credentials.json")).or_else(|| keychain_login(dir))?;
     let o = &v["claudeAiOauth"];
     o["accessToken"].as_str()?;
     Some(Login { expires: o["expiresAt"].as_i64().unwrap_or(0) })
